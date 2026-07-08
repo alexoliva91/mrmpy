@@ -1,4 +1,8 @@
-# mrmpy-dev
+# mrmpy
+
+Disclaimer: while the code was written by me, with little help from LLM with code compleion, the present README and all the docs and wiki are
+entirely written by LLM tools, as I strongly believe they do a far better job than humans in this specific task. Nonetheless, error may still
+be present, therefore please open an issue if you think something is wrong.
 
 **A modified R-matrix forward model for Trojan Horse Method (THM) reactions,
 fast enough to drive MCMC fits.**
