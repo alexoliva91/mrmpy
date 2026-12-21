@@ -1,7 +1,7 @@
 """Complete performance benchmark of mrmpy across the example cases.
 
 For every reaction case under ``examples/cases/`` (auto-discovered, same
-mechanism as ``run_example.py`` -- see ``--case`` below), this script
+mechanism as ``mrmpy fit`` -- see ``--case`` below), this script
 measures:
 
 1. model construction time (warm disk cache) and forward-model cost:
@@ -11,7 +11,7 @@ measures:
 2. frequentist fits of the same likelihood (same forward model, data,
    bounds and starting points):
      * scipy.optimize.least_squares  (Trust Region Reflective, bounded,
-       numerical Jacobian) from the notebook values and from a
+       numerical Jacobian) from the reference values and from a
        perturbed start, with 1-sigma errors from the J^T J covariance;
      * scipy.optimize.minimize Nelder-Mead (derivative-free, bounded);
      * scipy.optimize.differential_evolution (global, bounded);
@@ -23,11 +23,11 @@ measures:
    *throughput* (cost per step, per likelihood call), not a converged
    posterior. For the complete, run-to-convergence result -- with real
    end-to-end wall time, corner plot and posterior cross-section band --
-   use ``run_example.py`` instead.
+   use ``mrmpy fit`` instead.
 
 Everything runs serially (no multiprocessing) so the numbers are
 directly comparable.  Results are printed and saved to JSON, keyed by
-case tag (the same key ``run_example.py``'s ``production_*.json`` uses,
+case tag (the same key the production ``production_*.json`` uses,
 so ``make_report.py`` can join the two by tag).
 
 Run (with warm Coulomb-table caches; see the fit_* examples):
@@ -35,8 +35,8 @@ Run (with warm Coulomb-table caches; see the fit_* examples):
     python examples/benchmark_mrmpy.py [--case <tag> ...] [--quick] [--out results.json]
 
 With no ``--case``, every discovered case is benchmarked (the boilerplate
-``template`` case is skipped, same convention as ``run_example.py --case
-all``) -- so this script works unmodified whether the tree has every
+``template`` case is skipped, same convention as ``--case
+all`` of ``mrmpy fit``) -- so this script works unmodified whether the tree has every
 example case or, as in the public release, just the shipped ones.
 """
 
@@ -76,24 +76,23 @@ def _timed_load(path):
 
 
 def _predict(fit):
-    """``CaseSpec.curve`` already encapsulates whatever smearing/
-    normalisation a given case needs (some cases use a non-default split
-    convolution), so this one generic closure works for every case without
-    per-case special-casing."""
-    return lambda theta: fit.curve(theta, fit.E)
+    """Model curves of every data-bearing dataset at ``theta``, so the
+    timing covers the same problem the fits solve."""
+    return lambda theta: [fit.curve(theta, ds.E, i)
+                          for i, ds in enumerate(fit.datasets)
+                          if ds.Y is not None]
 
 
 def _build_cases(tags, modules, steps, thin_by):
     """Import each requested case tag and assemble its ``CASES`` entry.
 
-    ``walkers`` defaults to ``4 * ndim`` (as in ``run_example.py``);
+    ``walkers`` defaults to ``4 * ndim`` (as in ``mrmpy fit``);
     ``steps``/``thin_by`` are the same for every case, overridable with
     ``--steps``/``--thin-by`` (default: 300/1 -- a short, unthinned probe
     sized to measure sampler throughput, deliberately decoupled from
-    ``run_example.py``'s production ``--max-steps``/``--thin-by``
-    defaults, which run to actual convergence instead). Per-case tuning
-    is no longer hand-picked here -- add a case module and it benchmarks
-    itself with sane defaults, no registration required.
+    ``mrmpy fit``'s production ``--max-steps``/``--thin-by``
+    defaults, which run to actual convergence instead). Any case module
+    is benchmarked with these defaults; no registration is required.
     """
     cases = []
     for tag in tags:
@@ -128,9 +127,10 @@ def bench_model(case):
         "grid_points": int(m.e_grid.size),
         "n_levels": sum(len(g.levels) for g in m.groups),
         "n_free": int(len(fit.FREE)),
-        "n_data": int(len(fit.E)),
+        "n_data": int(sum(len(ds.E) for ds in fit.datasets
+                              if ds.Y is not None)),
         "build_warm_s": case["build_s"],
-        "t_unsmeared_ms": 1e3 * time_call(lambda: m.unsmeared(th)),
+        "t_unsmeared_ms": 1e3 * time_call(lambda: m.unsmeared(th[:m.n_params])),
         "t_predict_ms": 1e3 * time_call(lambda: case["predict"](th)),
         "t_logprob_ms": 1e3 * time_call(lambda: fit.log_prob(x0)),
         "chi2_start": float(-2 * fit.log_prob(x0)),
@@ -147,8 +147,12 @@ def _counted(f):
 
 
 def bench_frequentist(case, quick=False):
-    fit, predict = case["fit"], case["predict"]
-    Y, DY = fit.Y, fit.DY
+    fit = case["fit"]
+    if any(ds.Y is not None and ds.likelihood != "gaussian"
+           for ds in fit.datasets):
+        print("  frequentist fits skipped: a non-Gaussian dataset has no "
+              "chi-square residual", flush=True)
+        return {}
     LO, HI = fit.LO, fit.HI
     x0 = fit.INITIAL.copy()
     rng = np.random.default_rng(7)
@@ -156,14 +160,14 @@ def bench_frequentist(case, quick=False):
                   LO + 1e-9, HI - 1e-9)
 
     def resid(x):
-        return (Y - predict(fit.full(x))) / DY
+        return fit.residuals(x)  # every Gaussian data-bearing dataset
 
     def chi2(x):
         return float(np.sum(resid(x) ** 2))
 
     out = {}
 
-    # -- least squares (TRF, bounded), notebook + perturbed start ------
+    # -- least squares (TRF, bounded), reference + perturbed start ------
     for tag, start in (("lsq_trf", x0), ("lsq_trf_perturbed", x0p)):
         r = _counted(resid)
         t0 = time.perf_counter()
@@ -315,7 +319,7 @@ def main():
               f"ESS/s = {mc['ess_per_s']:.1f}", flush=True)
 
         # keyed by tag (not the display name) so make_report.py can join
-        # this against production_*.json, which run_example.py keys by tag
+        # this against production_*.json, which are keyed by tag
         results["cases"][case["tag"]] = {**r, "name": name}
 
     with open(args.out, "w") as f:

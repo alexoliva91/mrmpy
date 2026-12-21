@@ -35,8 +35,9 @@ Channel classification (by *sample*, not by central value):
   (complex) samples are stored but no single summary is quoted, because
   the quantity is physically inhomogeneous across the posterior.
 
-In the formal parametrization only the group-reference level's
-parameters are physical, so for formal-mode models with interference
+In the formal parametrization only the reference level's parameters
+(each group's lowest-energy level, or the one flagged ``boundary_level``)
+are physical, so for formal-mode models with interference
 groups every sample is converted with :meth:`MRMModel.to_physical`
 before the transform (noted in the table header).
 """
@@ -44,7 +45,6 @@ before the transform (noted in the table header).
 from __future__ import annotations
 
 import functools
-import multiprocessing
 import os
 import time
 
@@ -58,35 +58,36 @@ from .spec import FitSpec
 def _load_spec(config):
     """Accept a YAML path or a FitSpec; register it for pool workers."""
     spec = config if isinstance(config, FitSpec) else load_config(config)
-    key = spec.config_path or f"__mem__:{id(spec)}"
-    _fit._SPEC_CACHE[key] = spec
-    return spec, key
+    return spec, _fit.register_spec(spec)
 
 
 def replot(config, *, outdir, procs=None, central=None, labels=None,
-          yscale=None, plot_frame=None) -> dict:
+          yscale=None, plot_frame=None, plot_levels=None) -> dict:
     """Regenerate plots and tables from the chain saved in ``outdir``.
 
     ``config`` is the case's YAML path (or a built FitSpec); ``central``
     overrides the config's ``fit.central``, ``labels``
     (``"plain"``/``"tex"``) the config's ``fit.labels``, ``yscale``
-    (``"linear"``/``"log"``) the config's ``fit.yscale``, and
-    ``plot_frame`` (``"cm"``/``"excitation"``) the config's
-    ``fit.plot_frame`` -- all for the posterior-ensemble cross-section
-    plot.  Returns the run diagnostics (fit-only fields
-    ``chi2_trf``/``acceptance``/``converged`` are None).
+    (``"linear"``/``"log"``) the config's ``fit.yscale``, ``plot_frame``
+    (``"cm"``/``"excitation"``) the config's ``fit.plot_frame``, and
+    ``plot_levels`` (bool) the config's ``fit.plot_levels`` (overlay each
+    level's energy posterior -- mode + 95% CI -- on the figure) -- all
+    for the posterior-ensemble cross-section plot.  Returns the run
+    diagnostics (fit-only fields ``chi2_trf``/``acceptance``/
+    ``converged`` are None).
     """
     spec, key = _load_spec(config)
     opts = _fit._resolve_options(spec, dict(central=central, labels=labels,
                                             yscale=yscale,
-                                            plot_frame=plot_frame))
-    procs = procs if procs else multiprocessing.cpu_count()
+                                            plot_frame=plot_frame,
+                                            plot_levels=plot_levels))
     run = _fit._load_run(spec, outdir)
     os.makedirs(os.path.join(outdir, "figures"), exist_ok=True)
-    with multiprocessing.Pool(procs) as pool:
+    with _fit._pool(procs) as pool:
         st3 = _fit._stage3(spec, key, outdir, pool, run, opts["central"],
                            labels=opts["labels"], yscale=opts["yscale"],
-                           plot_frame=opts["plot_frame"])
+                           plot_frame=opts["plot_frame"],
+                           plot_levels=opts["plot_levels"])
     print(f"  plots + tables in {st3['t_plot_s']:.0f} s "
           f"(wrote {st3['qfile']}, {st3['pfile']})", flush=True)
     return dict(name=spec.name, tag=spec.tag, outdir=outdir,
@@ -107,27 +108,47 @@ def _widths_for(key, exact, x):
     where applicable) theta the widths are derived from."""
     spec = _fit._get_spec(key)
     m = spec.model
-    theta = spec.full(x)
-    if m.parametrization == "formal" and \
-            any(len(g.levels) > 1 for g in m.groups):
-        theta = m.to_physical(theta)
-    rows = m.observed_widths(theta, fast=not exact)
+    # physics-only prefix: the model does not own the nuisance
+    # (norm/de) tail FitSpec.full() appends
+    theta = _fit._physical_theta(spec, x)
+    rows = m.observed_widths(theta, fast=not exact, _physical=True)
     ers = [theta[m.param_index((gi, li), "E")]
            for gi, g in enumerate(m.groups) for li in range(len(g.levels))]
-    return np.array([complex(e) for e in ers]
-                    + [complex(w) for glev in rows for row in glev
-                       for w in row])
+    return np.array([*ers, *(w for glev in rows for row in glev
+                             for w in row)], dtype=complex)
 
 
 def _anc_for(key, level_pos, ci, x):
-    """Pool worker: one retained sample -> anc2 of one bound channel."""
+    """Pool worker: one retained sample -> ``(C^2, C~^2)`` of one bound
+    channel (see :meth:`MRMModel.anc2`)."""
     spec = _fit._get_spec(key)
     m = spec.model
-    theta = spec.full(x)
-    if m.parametrization == "formal" and \
-            any(len(g.levels) > 1 for g in m.groups):
-        theta = m.to_physical(theta)
-    return m.anc2(level_pos, ci, theta)
+    return m._anc2_both(level_pos, ci, spec.full(x)[:m.n_params])
+
+
+def _domain_flagged_levels(model):
+    """(gi, li) -> True for every level appearing in a Brune mass-matrix
+    ``|M_ij| > 1`` violating pair (:meth:`MRMModel.domain_report`,
+    evaluated once at ``theta0`` -- a structural diagnostic of the
+    declared level scheme, not a per-sample quantity).  ``{}`` for a
+    formal-mode model (``domain_report`` is only defined in brune mode)
+    or a brune-mode model with no multi-level group.  A level in a
+    violating pair has no real formal counterpart, so *any* single-level
+    summary derived from it -- an observed width Gamma_obs foremost --
+    is not a physical quantity; see the Brune mass-matrix domain
+    condition described in ``docs/ARCHITECTURE.md``'s "The level matrix
+    and cross section" section.  This is a WARN-ONLY annotation on the
+    postprocess output, never a refusal."""
+    if model.parametrization != "brune":
+        return {}
+    flagged = {}
+    for gi, (g, report) in enumerate(zip(model.groups, model.domain_report())):
+        if report is None or not report.violating_pairs:
+            continue
+        for p in report.violating_pairs:
+            flagged[(gi, p["i"])] = g.label
+            flagged[(gi, p["j"])] = g.label
+    return flagged
 
 
 def _channel_meta(model):
@@ -149,18 +170,27 @@ def _channel_meta(model):
 
 
 def _widths_impl(spec, key, outdir, pool, flat, central, exact=False,
-                 labels="plain"):
-    """Core width-posterior computation on already-retained samples."""
+                 labels="plain", anc="tilde"):
+    """Core width-posterior computation on already-retained samples.
+    ``anc`` (``"tilde"``/``"plain"``) selects which ANC^2 convention is
+    the primary one (summary dict, corner plot, ``<name>`` npz key); the
+    table and the npz carry both."""
     m = spec.model
     tag = spec.tag
     n = flat.shape[0]
     t0 = time.perf_counter()
-    formal_converted = (m.parametrization == "formal"
-                        and any(len(g.levels) > 1 for g in m.groups))
+    formal_converted = _fit._formal_multilevel(m)
 
     lev_meta, ch_meta = _channel_meta(m)
     names = [mt[0] for mt in ch_meta]
     nlev = len(lev_meta)
+    # Levels whose Brune M fails |M_ij| <= 1 for some partner in
+    # their group -- see _domain_flagged_levels; additive/warn-only, does
+    # not change any computed value below.
+    flagged_levels = _domain_flagged_levels(m)
+    # Levels whose J^pi group has >1 level -- their observed widths are
+    # the per-level Thomas approximation
+    approx = [len(m.groups[mt[1][0]].levels) > 1 for mt in ch_meta]
 
     # every retained sample through observed_widths (the exact procedure;
     # see module docstring); the worker also returns the physical
@@ -183,13 +213,17 @@ def _widths_impl(spec, key, outdir, pool, flat, central, exact=False,
             kinds.append("mixed")
 
     samples = {}
+    anc_both = {}           # npz-only: <name>.C2 and <name>.Ct2
     for j, kind in enumerate(kinds):
         if kind == "gamma":
             samples[names[j]] = np.real(W[:, j])
         elif kind == "anc2":
             _, level_pos, ci, _, _ = ch_meta[j]
-            samples[names[j]] = np.array(mapper(
+            both = np.array(mapper(
                 functools.partial(_anc_for, key, level_pos, ci), flat))
+            anc_both[names[j] + ".C2"] = both[:, 0]
+            anc_both[names[j] + ".Ct2"] = both[:, 1]
+            samples[names[j]] = both[:, 0 if anc == "plain" else 1]
         else:
             print(f"  WARNING: {names[j]}: the resonance energy straddles "
                   "this channel's threshold across the posterior -- the "
@@ -198,10 +232,26 @@ def _widths_impl(spec, key, outdir, pool, flat, central, exact=False,
                   flush=True)
             samples[names[j]] = W[:, j]          # raw complex, unsummarized
 
+    # Warn once per flagged level (not once per channel) that its
+    # channels' Gamma_obs/ANC^2 below are not physical quantities -- see
+    # _domain_flagged_levels.
+    warned_levels = set()
+    for j, (name, level_pos, _, _, lj) in enumerate(ch_meta):
+        jpi_label = flagged_levels.get(level_pos)
+        if jpi_label is None or level_pos in warned_levels:
+            continue
+        warned_levels.add(level_pos)
+        print(f"  WARNING: {lev_meta[lj][0]} (J^pi {jpi_label}): this "
+              "level's Brune mass matrix M has |M_ij| > 1 with another "
+              "level in its group -- no real formal counterpart exists, "
+              "so its observed width(s)/ANC^2 below are not physical "
+              "quantities (see mrmpy.brune.domain_report for the full "
+              "pairwise report)", flush=True)
+
     # ---- summary table -------------------------------------------------
     csuf = "" if central == "median" else f"_{central}"
-    kind_label = {"gamma": "Gamma [MeV]", "anc2": "ANC^2 [fm^-1]",
-                  "mixed": "mixed"}
+    kind_label = {"gamma": "Gamma [MeV]", "mixed": "mixed"}
+    anc_rows = (("Ct2", "C~^2 [fm^-1]"), ("C2", "C^2 [fm^-1]"))
     if central == "mode":
         cdesc = "mode (most probable value)"
     else:
@@ -218,24 +268,44 @@ def _widths_impl(spec, key, outdir, pool, flat, central, exact=False,
                 + (" | formal -> physical (Brune) conversion applied "
                    "per sample" if formal_converted else "") + "\n")
         f.write("# kinds: Gamma = observed partial width (channel open "
-                "for every sample); ANC^2 = squared ANC (channel bound "
-                "for every sample);\n#        mixed = threshold-"
+                "for every sample); C~^2, C^2 = squared ANC (channel "
+                "bound for every sample;\n#        C~ = l! C / Gamma(l+1+eta), "
+                "Tribble et al., Rep. Prog. Phys., 2014, Eq. 2.16);\n"
+                "#        mixed = threshold-"
                 "straddling posterior, no summary (see the npz for the "
                 "raw samples)\n")
+        if warned_levels:
+            f.write("# * = this level's Brune M has |M_ij| > 1 with "
+                    "another level in its group -- no real formal "
+                    "counterpart exists, so Gamma_obs/ANC^2 is not a "
+                    "physical quantity there\n")
+        if any(approx):
+            f.write("# ~ = observed width/ANC^2 of a level sharing its "
+                    "J^pi group with other levels: per-level Thomas "
+                    "approximation (Lane & Thomas, Rev. Mod. Phys., 1958, "
+                    "Eqs. XII.3.3-3.6; Brune, Phys. Rev. C, 2002, "
+                    "Eq. 16)\n")
         f.write(f"#\n# {'parameter':<16s} {'kind':>14s} {cdesc.split()[0]:>14s} "
                 f"{'+95%':>13s} {'-95%':>13s} {'q2.5':>14s} {'q97.5':>14s}\n")
-        for name, kind in zip(names, kinds):
+        for name, kind, level_pos, ap in zip(names, kinds,
+                                             (mt[1] for mt in ch_meta),
+                                             approx):
+            flag = ("*" if level_pos in flagged_levels else "") \
+                + ("~" if ap else "")
             if kind == "mixed":
-                f.write(f"  {name:<16s} {'mixed':>14s} {'--':>14s} "
+                f.write(f"  {name + flag:<16s} {'mixed':>14s} {'--':>14s} "
                         f"{'--':>13s} {'--':>13s} {'--':>14s} {'--':>14s}\n")
                 continue
-            col = samples[name]
-            lo, hi = np.percentile(col, [2.5, 97.5])
-            c = (_fit._marginal_modes(col[:, None])[0]
-                 if central == "mode" else float(np.median(col)))
-            f.write(f"  {name:<16s} {kind_label[kind]:>14s} {c:14.6g} "
-                    f"{hi - c:+13.6g} {-(c - lo):+13.6g} {lo:14.6g} "
-                    f"{hi:14.6g}\n")
+            rows = ([(anc_both[f"{name}.{sfx}"], lab)
+                     for sfx, lab in anc_rows] if kind == "anc2"
+                    else [(samples[name], kind_label[kind])])
+            for col, lab in rows:
+                lo, hi = np.percentile(col, [2.5, 97.5])
+                c = (_fit._marginal_modes(col[:, None])[0]
+                     if central == "mode" else float(np.median(col)))
+                f.write(f"  {name + flag:<16s} {lab:>14s} {c:14.6g} "
+                        f"{hi - c:+13.6g} {-(c - lo):+13.6g} {lo:14.6g} "
+                        f"{hi:14.6g}\n")
 
     # ---- full posterior samples (the PDFs) ------------------------------
     # central-estimate independent, so no _<central> suffix; the physical
@@ -243,9 +313,10 @@ def _widths_impl(spec, key, outdir, pool, flat, central, exact=False,
     ename = [nm for nm, _ in lev_meta]
     sfile = os.path.join(outdir, f"width_samples_{tag}.npz")
     np.savez(sfile, **{nm: er[:, lj] for lj, nm in enumerate(ename)},
-             **samples,
+             **samples, **anc_both,
              **{"_kinds": np.array(["er"] * nlev + kinds),
-                "_names": np.array(ename + names)})
+                "_names": np.array(ename + names),
+                "_approx": np.array([False] * nlev + approx)})
 
     # ---- corner plot: resonance energies + summarizable channels --------
     # same column order as the sampled-parameter corner (each level's E,
@@ -263,16 +334,18 @@ def _widths_impl(spec, key, outdir, pool, flat, central, exact=False,
                     or np.std(samples[names[j]]) == 0:
                 continue
             cols.append(samples[names[j]])
-            key_map = "anc2" if kinds[j] == "anc2" else "width"
+            key_map = ("width" if kinds[j] != "anc2"
+                       else "anc2" if anc == "plain" else "anc2t")
             clabels.append(
                 tex[key_map].get(names[j], names[j]) if tex else
-                names[j] + (" [ANC2]" if kinds[j] == "anc2" else ""))
+                names[j] + (f" [{'C2' if anc == 'plain' else 'Ct2'}]"
+                            if kinds[j] == "anc2" else ""))
     if cols:
         _, corner, plt = _fit._import_mcmc()
         data = np.column_stack(cols)
         fig = corner.corner(data, labels=clabels,
                             range=_fit._corner_ranges(data),
-                            quantiles=[0.16, 0.5, 0.84], show_titles=True,
+                            quantiles=_fit._CREDIBLE_QUANTILES, show_titles=True,
                             title_fmt=".3g", title_kwargs={"fontsize": 9},
                             label_kwargs={"fontsize": 10})
         fig.suptitle(f"{spec.name} derived width posteriors "
@@ -295,7 +368,7 @@ def _widths_impl(spec, key, outdir, pool, flat, central, exact=False,
 
 
 def compute_widths(config, *, outdir, procs=None, central=None,
-                   exact=False, labels=None) -> dict:
+                   exact=False, labels=None, anc=None) -> dict:
     """Derive the partial-width (and bound-channel ANC^2) posterior PDFs
     from the chain saved in ``outdir``.
 
@@ -305,7 +378,9 @@ def compute_widths(config, *, outdir, procs=None, central=None,
     ``exact=True`` recomputes penetrability and shift derivative with the
     exact mpmath primitives per sample (slow; for final numbers).
     ``labels`` (``"plain"``/``"tex"``) overrides the config's
-    ``fit.labels`` for the corner-plot axis labels.
+    ``fit.labels`` for the corner-plot axis labels; ``anc``
+    (``"tilde"``/``"plain"``) overrides ``fit.anc``, the primary ANC^2
+    convention (both are always tabulated).
 
     Writes ``widths_<tag>.dat`` (summary table),
     ``width_samples_<tag>.npz`` (the full posterior samples, including
@@ -316,11 +391,11 @@ def compute_widths(config, *, outdir, procs=None, central=None,
     ``{names, kinds, summary, n_samples, files}``.
     """
     spec, key = _load_spec(config)
-    opts = _fit._resolve_options(spec, dict(central=central, labels=labels))
-    procs = procs if procs else multiprocessing.cpu_count()
+    opts = _fit._resolve_options(spec, dict(central=central, labels=labels,
+                                            anc=anc))
     run = _fit._load_run(spec, outdir)
     os.makedirs(os.path.join(outdir, "figures"), exist_ok=True)
-    with multiprocessing.Pool(procs) as pool:
+    with _fit._pool(procs) as pool:
         return _widths_impl(spec, key, outdir, pool, run["flat"],
                             central=opts["central"], exact=exact,
-                            labels=opts["labels"])
+                            labels=opts["labels"], anc=opts["anc"])

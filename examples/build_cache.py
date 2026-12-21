@@ -19,7 +19,7 @@ invocations, so the cases can be built in separate runs:
     python examples/build_cache.py --case all
 
 Case modules are discovered automatically from ``examples/cases/*.py``
-(same mechanism as ``run_example.py``/``benchmark_mrmpy.py``), so this
+(same mechanism as ``mrmpy fit``/``benchmark_mrmpy.py``), so this
 works whether the tree has every example case or, as in the public
 release, just the shipped ones -- no per-case registration needed.
 """
@@ -34,6 +34,7 @@ import shutil
 import time
 
 import mrmpy
+from mrmpy.channels import default_cache_dir
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,9 +48,7 @@ def _discover_cases():
 
 
 def cache_dir() -> str:
-    return os.path.join(os.environ.get("XDG_CACHE_HOME",
-                                       os.path.expanduser("~/.cache")),
-                        "mrmpy")
+    return default_cache_dir()
 
 
 def main():

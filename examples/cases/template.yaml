@@ -1,66 +1,30 @@
-# TEMPLATE THM case: copy this file and fill in your reaction.
+# Template: copy it, edit the blocks marked >>> EDIT, then
 #
-# This is the boilerplate for a new modified-R-matrix (THM/HOES) fit.
-# Copy it to <your_case>.yaml and edit the blocks marked >>> EDIT.
-# Everything else -- model assembly, level-matrix inversion, THM form
-# factor, smearing, optimizer/emcee plumbing, plots and tables -- is
-# handled by mrmpy:
+#     mrmpy normalize your_case.yaml       # anchor the normalization
+#     mrmpy fit your_case.yaml --quick     # test
+#     mrmpy fit your_case.yaml --init de   # fit
 #
-#     mrmpy normalize your_case.yaml     # once: anchor the norm
-#     mrmpy fit your_case.yaml --quick   # smoke test
-#     mrmpy fit your_case.yaml --init de # real fit, global search start
-#
-# or from Python:  from mrmpy import run_fit; run_fit("your_case.yaml")
-#
-# The placeholder values below are physically sensible (a generic
-# p + A -> alpha + B reaction), so the template runs out of the box.
+# It runs as it is, with placeholder data. A parameter with a prior is
+# sampled; without one it is fixed. Priors: {normal: [mean, sigma]} or
+# {uniform: [lo, hi]}. All keys: docs/wiki/05-configuration.md
 
-name: template                     # >>> EDIT display name, e.g. A(x,y)B
+name: template                     # >>> EDIT
 
-# ===========================================================================
-# 1. >>> EDIT: the particle pairs (entrance and exit)
-# ===========================================================================
-# A pair carries kinematics AND its threshold.
-#   mass1, mass2       : masses (amu); z1, z2: charges (0 for a neutron).
-#   radius             : channel radius (fm); a common choice is
-#                        r0 (A1^(1/3) + A2^(1/3)) with r0 = 1.3 fm.
-#   separation_energy  : sets the channel's energy zero.  Only the
-#                        DIFFERENCE between the pairs enters (= Q-value):
-#                        the standard convention is entrance = Q, exit = 0.
-#   closed_channel     : below-threshold penetrability, "continue"
-#                        (analytic continuation, default) or "zero".
-#   spin1/parity1/...  : optional fragment spins/parities; when given,
-#                        the (l, s) selection rules are validated.
-#   tex                : optional LaTeX token for this pair's particle in
-#                        publication plot labels (`--labels tex`), e.g.
-#                        'p', '\alpha', 'n'.  Used verbatim inside the
-#                        gamma/Gamma/C^2 subscripts; omit to fall back to
-#                        the pair's name in upright (\mathrm) type.
+# >>> EDIT: particle pairs. Masses in amu, channel radius in fm, for example
+# 1.3 (A1^(1/3) + A2^(1/3)). Only the difference of the separation energies
+# (MeV) matters: entrance = Q-value, exit = 0.
+# Optional: spin1, parity1, spin2, parity2 (needed for on-shell observables),
+# excitation_energy, identical, closed_channel, tex (symbol in plots).
 pairs:
   entrance: {mass1: 1.0, mass2: 12.0, z1: 1, z2: 6, radius: 4.278,
              separation_energy: 1.5, closed_channel: zero, tex: p}
   exit:     {mass1: 4.0, mass2: 9.0, z1: 2, z2: 4, radius: 5.0,
              closed_channel: zero, tex: '\alpha'}
 
-# ===========================================================================
-# 2. >>> EDIT: the resonant levels of the compound system
-# ===========================================================================
-#   jpi    : "J^pi", e.g. 3/2+, 1-, 2+.
-#   energy : level energy in the model's energy_frame ("cm" by default;
-#            negative = subthreshold).  A bare number is a FIXED value;
-#            a {value, prior} mapping makes it a sampled parameter.
-#   widths : one entry per partial channel feeding the level; the sign of
-#            the amplitude carries the interference phase.
-#   group  : levels interfere ONLY if they share the same group tag AND
-#            J^pi; omit it for independent levels.
-#   priors : {normal: [mu, sigma]} or {uniform: [lo, hi]}; a parameter
-#            without a prior is held fixed.  An optional scatter: sets the
-#            per-parameter walker-ball sigma (defaults: 0.001 for
-#            energies, 0.01 otherwise).
-#   tex    : optional LaTeX token for this level in publication labels,
-#            e.g. '2^+_1'.  Omit and mrmpy uses the J^pi with a 1-based
-#            per-J^pi index (5^-_1, 5^-_2, ...).  Width labels read
-#            channel-then-level, e.g. gamma_{alpha, 2^+_1}.
+# >>> EDIT: levels. Energies in MeV, entrance c.m. (negative = sub-threshold);
+# width amplitudes in MeV^(1/2), whose signs set the interference. Levels with
+# the same jpi interfere.
+# Optional: label, tex, boundary_level, interference, interference_group.
 levels:
   - jpi: 1-
     energy: {value: 0.10, prior: {normal: [0.10, 0.005]}}
@@ -72,96 +36,74 @@ levels:
     widths:
       - {pair: entrance, l: 2, value: 0.25, prior: {uniform: [0.0, 1.0]}}
       - {pair: exit,     l: 2, value: 0.15, prior: {uniform: [0.0, 1.0]}}
-  # an interference doublet (same group + same jpi):
-  # - {jpi: 1-, group: g1, energy: -0.05, widths: [...]}
-  # - {jpi: 1-, group: g1, energy:  0.30, widths: [...]}
 
-# ===========================================================================
-# 3. >>> EDIT: the measured reaction
-# ===========================================================================
-#   binding_energy : binding energy of the transferred particle in the
-#                    Trojan-Horse nucleus (2.225 = deuteron), entering the
-#                    half-off-shell momentum of the THM form factor.
-#   sigma_res      : Gaussian energy resolution (1 sigma, MeV).
-#   smear_windows  : optional convolution window(s); several windows are
-#                    summed (e.g. to split the convolution around an
-#                    excluded grid point); extrapolate: true extends the
-#                    model linearly outside the grid.
-#   norm           : overall yield normalization.  Anchor it to a
-#                    literature reference resonance with `mrmpy normalize`
-#                    (see the normalization_anchor block below), then use
-#                    the printed (N, sigma_N) as its Gaussian prior.
-#   tex            : optional LaTeX token for this reaction's norm label
-#                    (`N_<tex>`) in publication plots, e.g. a dataset tag.
-reaction:
-  entrance: entrance
-  exit: exit
-  binding_energy: 2.225
-  sigma_res: 0.020
-  norm: {value: 1.0e4, prior: {normal: [1.0e4, 200.0]}}
+# >>> EDIT: reactions. binding_energy (MeV) is that of the Trojan Horse
+# nucleus, here the deuteron.
+reactions:
+  - label: main
+    entrance: entrance
+    exit: exit
+    binding_energy: 2.225
+  # - {label: direct, entrance: entrance, exit: exit, observable: sfactor}      # or sigma
+  # - {label: elastic, entrance: entrance, exit: entrance, observable: dsigma}
 
-# ===========================================================================
-# 4. >>> EDIT: model grid and parametrization
-# ===========================================================================
-#   e_grid    : entrance-c.m. grid (MeV) the model is computed on before
-#               smearing; segments are concatenated (+ deduplicated).  It
-#               must cover the data padded by several sigma_res; add a
-#               second, finer segment across any level narrower than the
-#               spacing.
-#   er_bounds : window (same frame as the level energies) over which the
-#               boundary-condition interpolants must be valid; it must
-#               contain every sampled resonance energy.
-#   parametrization : brune (recommended for MCMC: priors act on physical
-#               energies/widths) or formal.
+# >>> EDIT: datasets, one per experiment. Several may name the same reaction.
+# sigma_res is the resolution (1 sigma, MeV). Use the prior printed by
+# `mrmpy normalize` for norm. Without data a curve is only plotted.
+# Optional: de, angle, exit_momentum, likelihood, smear_windows, extrapolate,
+# e_plot, tex.
+datasets:
+  - label: main
+    reaction: main
+    sigma_res: 0.020
+    norm: {value: 1.0e4, prior: {normal: [1.0e4, 200.0]}}
+    data:                          # or {file: my_data.csv}: columns E, Y, DY,
+                                   # header line, if any, starting with #
+      E:  [0.02, 0.06, 0.10, 0.14, 0.18, 0.22, 0.26, 0.30]
+      Y:  [1200, 3500, 8200, 5100, 2400, 4800, 7900, 3600]
+      DY: [ 300,  500,  900,  650,  400,  600,  850,  500]
+  # - label: direct1
+  #   reaction: direct
+  #   norm: {value: 1.0, prior: {normal: [1.0, 0.08]}}
+  #   data: {file: data/direct.csv}
+  # - {label: elastic_140, reaction: elastic, angle: 140.0, norm: 1.0, data: {file: data/elastic.csv}}
+
+# Curves without data, evaluated over the posterior by `mrmpy calculate`.
+# predictions:
+#   - label: extrapolation
+#     entrance: entrance
+#     exit: exit
+#     observable: angle_integrated   # cross section and S-factor; or hoes
+#     energy: {low: 0.8, high: 1.5, step: 0.005}
+#     sigma_res: 0.020               # optional
+
+# >>> EDIT: model grid (MeV, entrance c.m.). Cover all the data plus several
+# sigma_res; add a finer segment across a level narrower than the step.
+# er_bounds must contain every sampled level energy.
+# Optional: interference, M_boundary, M_penetrability, M_coulomb.
 model:
   e_grid: [{start: -0.3, stop: 0.8, step: 1.0e-3}]
   er_bounds: [-0.3, 0.8]
-  energy_frame: cm
-  parametrization: brune
+  energy_frame: cm                 # or excitation
+  parametrization: brune           # or formal
 
-# ===========================================================================
-# 5. >>> EDIT: your experimental HOES data
-# ===========================================================================
-# Either a CSV with three columns E, Y, DY (path relative to this file):
-#   data: {file: data/your_case.csv}
-# or inline lists.  yield_scale (optional) multiplies Y and DY on load.
-data:
-  E:  [0.02, 0.06, 0.10, 0.14, 0.18, 0.22, 0.26, 0.30]
-  Y:  [1200, 3500, 8200, 5100, 2400, 4800, 7900, 3600]
-  DY: [ 300,  500,  900,  650,  400,  600,  850,  500]
-
-# ===========================================================================
-# 6. sampler settings (all optional; CLI flags override)
-# ===========================================================================
+# Sampler and plots (optional; command-line flags take precedence)
 fit:
   e_plot: {start: -0.05, stop: 0.35, n: 400}
-  walkers: 0            # 0 -> 4 * (number of sampled parameters)
-  max_steps: 5000       # cap on stored steps per walker
-  thin_by: 10           # store every thin_by-th proposal
-  moves: stretch        # stretch | de | mix
-  init: initial         # initial | trf | de (global search; recommended
-                        # for a new reaction without hand-tuned values)
+  walkers: 0                       # 0: 4 per parameter
+  max_steps: 5000
+  thin_by: 10
+  tau_factor: 10                   # converged at this many autocorrelation times
+  moves: stretch                   # stretch | de | mix
+  init: initial                    # initial | trf | de
   seed: 42
-  labels: plain         # corner-plot axis labels: plain (parameter names)
-                        # or tex (publication LaTeX: E / gamma / Gamma /
-                        # C^2 with J^pi subscripts, using the tex: tokens
-                        # above).  CLI: --labels tex
-  yscale: linear        # y-axis scale of the posterior-ensemble
-                        # cross-section plot: linear | log.  CLI: --yscale log
-  plot_frame: cm        # x-axis energy frame of that same plot: cm
-                        # (entrance c.m., default) | excitation
-                        # (compound-nucleus excitation energy = E_cm +
-                        # the entrance pair's separation_energy [+
-                        # excitation_energy]).  CLI: --plot-frame excitation
+  labels: plain                    # plain | tex
+  yscale: linear                   # linear | log
+  plot_frame: cm                   # cm | excitation
+  plot_levels: false               # show the level energies on the plot
 
-# ===========================================================================
-# 7. >>> EDIT: normalization anchoring (used by `mrmpy normalize`)
-# ===========================================================================
-# The reference level(s) (indices into the levels list above) whose
-# literature parameters are trusted, and the energy window they dominate.
-# ref_levels also accepts the literal 'all' to treat every declared level
-# as a reference (e.g. when every resonance is a trusted literature value
-# and only the overall scale N is being fit).
+# >>> EDIT: reference levels with known parameters (positions in the list, from
+# 0, or all) and the energy window that they dominate.
 normalization_anchor:
   ref_levels: [1]
   window: [0.20, 0.30]

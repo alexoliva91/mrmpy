@@ -1,276 +1,237 @@
 # 1. The physics
 
-[← Wiki home](HOME.md) · [Next: Installation & quick start →](02-installation-and-quickstart.md)
-
-This page explains **what mrmpy computes and why**. It is written for an
-experimental nuclear astrophysicist who knows R-matrix phenomenology but wants
-to understand precisely how the Trojan Horse Method (THM) changes the cross
-section, and how mrmpy implements that change. The equations here are the ones
-in the code; the software that evaluates them is described from
-[The data model](03-data-model.md) onwards.
-
-**Contents**
-
-- [The problem THM solves](#the-problem-thm-solves)
-- [On-shell vs. half-off-shell](#on-shell-vs-half-off-shell)
-- [The modified R-matrix cross section](#the-modified-r-matrix-cross-section)
-- [The interior: the level matrix](#the-interior-the-level-matrix)
-- [The channel surface: form factor vs. penetrability](#the-channel-surface-form-factor-vs-penetrability)
-- [Coherence rules and the spin weight](#coherence-rules-and-the-spin-weight)
+- [THM in brief](#thm-in-brief)
+- [The HOES cross section](#the-hoes-cross-section)
+- [The level matrix](#the-level-matrix)
+- [The transfer amplitude](#the-transfer-amplitude)
+- [Coherence and spin weight](#coherence-and-spin-weight)
 - [Sub-threshold levels and ANCs](#sub-threshold-levels-and-ancs)
-- [Energy resolution smearing](#energy-resolution-smearing)
-- [Formal vs. Brune parametrization](#formal-vs-brune-parametrization)
-- [Relation to conventional R-matrix](#relation-to-conventional-r-matrix)
+- [Formal and Brune parametrizations](#formal-and-brune-parametrizations)
+- [Observed widths](#observed-widths)
+- [On-shell observables](#on-shell-observables)
+- [Energy resolution and likelihood](#energy-resolution-and-likelihood)
+- [Comparison with AZURE2](#comparison-with-azure2)
 - [References](#references)
 
----
+Short citations refer to the [references](#references) at the end.
 
-## The problem THM solves
+## THM in brief
 
-Charged-particle reaction cross sections of astrophysical interest are
-suppressed at low energy by the Coulomb barrier, often to the point of being
-unmeasurable directly at the Gamow window. The **Trojan Horse Method** sidesteps
-the barrier: instead of measuring `A(x, y)B` directly, one measures a
-quasi-free three-body reaction `A + a → y + B + s`, in which the "Trojan Horse"
-nucleus `a = x + s` carries the participant `x` into the nuclear interaction
-region while the spectator `s` flies off carrying most of the entrance-channel
-momentum. Because `x` is delivered by the break-up of `a` rather than by a beam
-that must tunnel through the barrier, the two-body sub-reaction `A(x, y)B` is
-sampled down to — and below — zero relative energy, free of Coulomb suppression
-and of electron screening.
-
-The price is that the `x + A` vertex is **half-off-energy-shell** (HOES): the
-relative momentum `p` of `x` and `A` is fixed by the break-up kinematics of `a`,
-not by the `x + A` relative energy `E`. mrmpy is a forward model for the HOES
-cross section of the two-body sub-reaction as a function of `E`.
-
-## On-shell vs. half-off-shell
-
-In an on-shell resonant reaction, the entrance-channel radial wave function at
-the channel surface is a combination of regular and irregular Coulomb functions,
-and the observable penetrability is `P_l(E) = kr / (F_l^2 + G_l^2)`, evaluated
-at the **on-shell** momentum `k = sqrt(2 mu E)/hbar`.
-
-In THM the participant `x` is transferred from the bound state inside `a`, so
-the entrance vertex is governed instead by the overlap of the `x + A` scattering
-state with the `x + s` bound-state wave function of `a`. In the plane-wave
-approximation used by the applications literature, that overlap is a **transfer
-form factor** evaluated at the half-off-shell momentum
+The reaction `A(x,y)B` is measured through the quasi-free three-body reaction
+`A(a, yB)s`, where `a = x + s` and `s` is a spectator. The participant
+`x` is released inside the Coulomb barrier, so the cross section is not
+suppressed at low energy and is free of electron screening. The entrance
+channel is then half off the energy shell (HOES): the relative momentum of `x`
+and `A` is
 
 ```
 p = sqrt(2 mu_xA (E + B_xs))
 ```
 
-where `B_xs` is the binding energy of `x` inside the Trojan Horse nucleus `a`
-(mrmpy's `binding_energy`). This momentum does **not** vanish at `E = 0` — that
-is exactly why THM reaches sub-Coulomb energies.
+with `B_xs` the binding energy of `a` (`binding_energy` in mrmpy, which must
+be positive). It does not vanish at `E = 0`.
 
-## The modified R-matrix cross section
+## The HOES cross section
 
-For a measured entrance→exit reaction, mrmpy computes the angle-integrated HOES
-cross section (arbitrary units)
+For each reaction, in arbitrary units:
 
 ```
-sigma(E) = sum_groups  scale · (2J+1) · (k_f / mu_f)
-             sum_{c_exit}  2 P_{c_exit}(E)
-             sum_{s_in} | sum_{lm} gamma_{l,c_exit} A_{lm}(E)
-                              sum_{c_in ∈ s_in} gamma_{m,c_in} M_{l(c_in)}(E) |^2
+sigma(E) = sum_J (2J+1) sum_f 2 P_f(E)
+             sum_{(l,s)} | sum_{λμ} gamma_λf A_λμ(E) gamma_μ,(l,s) M_l(E) |^2
 ```
 
-Reading this from the inside out:
+`A` is the level matrix, `M_l` the transfer amplitude, `P_f` the exit
+penetrability and `gamma` the reduced-width amplitudes. `M_l` replaces the
+entrance penetrability; nothing else differs from ordinary R-matrix theory.
+Closed exit channels ($E_{\rm exit} \le 0$) give `0`.
 
-- `A_{lm}(E)` is the **level matrix** (the interior R-matrix algebra, shared with
-  conventional codes) — see [below](#the-interior-the-level-matrix).
-- `M_{l(c_in)}(E)` is the **THM transfer form factor** in the entrance channel —
-  the piece that *replaces* the entrance penetrability.
-- `2 P_{c_exit}(E)` and `k_f / mu_f` are the ordinary exit-channel penetrability
-  and flux factor.
-- `gamma_{·,c}` are the reduced-width amplitudes — the fit parameters.
-- `(2J+1)` is the statistical spin weight of the `J^pi` group; `scale` is a fixed
-  per-level multiplier.
+The exit momentum $k_f$ and reduced mass $\mu_f$ do not appear, as in ApJ
+**708**, 796 (2010) Eq. 6, Mukhamedzhanov (2011) Eq. 115, Tribble (2014)
+Eq. 2.79 and MSB (2017) Eq. 34. `exit_momentum: true` (per dataset)
+multiplies by $k_f/\mu_f$ instead, as in ApJ **777**, 143 (2013) Eq. 14 and
+Tumino et al., Annu. Rev. Nucl. Part. Sci. **71**, 345 (2021) Eq. 50.
 
-The sums encode the coherence structure (what interferes with what), covered
-[below](#coherence-rules-and-the-spin-weight).
-
-## The interior: the level matrix
-
-For one `J^pi` interference group, the inverse level matrix in the **formal**
-parametrization is the standard Lane–Thomas form
+## The level matrix
 
 ```
-(A^-1)_{lm}(E) = (E_l - E) delta_{lm} - sum_c gamma_{lc} gamma_{mc} [ S_c(E) - B_c + i P_c(E) ]
+(A^-1)_λμ = (E_λ - E) delta_λμ - sum_c gamma_λc gamma_μc [S_c(E) - B_c + i P_c(E)]
 ```
 
-summed over **every** channel `c = (pair, l, s)` of the group. Here:
+This is the Lane-Thomas form with shift function `S_c`, penetrability `P_c`
+and boundary constant `B_c`, summed over all channels `c = (pair, l, s)`.
 
-- `E_l` is the (formal) energy of level `l`;
-- `S_c(E)` is the R-matrix shift function and `P_c(E)` the penetrability, both
-  functions of the pair kinematics and orbital `l` only (channel spin `s` is a
-  label — see [the data model](03-data-model.md#channel-spin-is-a-label));
-- `B_c` is the boundary constant.
+All levels with the same `J^pi` interfere through one matrix. With
+`interference: false` (global or per level) or `interference_group`, a `J^pi`
+is split into matrices that add incoherently: the isolated-resonance
+approximation of ApJ **777**, 143 (2013), Eq. 14. Splitting one `J^pi` into
+several `interference_group`s emits a warning, since it is valid only for
+subgroups that do not interfere with each other (otherwise S-matrix
+unitarity is violated). `dsigma` reactions refuse it.
 
-This is *identical* to what a conventional R-matrix code assembles: mrmpy borrows
-the interior algebra unchanged. In the Brune parametrization the bracket is
-replaced by Brune's energy-dependent S-tilde matrices; see
-[Formal vs. Brune](#formal-vs-brune-parametrization).
-
-The level matrix `A` is obtained by inverting `A^-1` at every grid energy. Any
-number of levels sharing a `(group, J^pi)` interfere coherently through this
-matrix; a level with no shared group is its own 1×1 matrix.
-
-## The channel surface: form factor vs. penetrability
-
-The defining departure from ordinary R-matrix is at the **channel surface**.
-For the entrance pair, the penetrability is replaced by the transfer form factor
+## The transfer amplitude
 
 ```
-M_l(E) = (B_xA - 1) j_l(rho) - rho · dj_l/drho ,   rho = p · r_xA / (hbar c)
+M_l(E) = (B - 1) j_l(rho) - rho j_l'(rho),    rho = p R_xA / hbar
 ```
 
-where `j_l` is the spherical Bessel function, `p` is the half-off-shell momentum
-above, `r_xA` is the entrance channel radius, and `B_xA` is the boundary
-constant of the entrance channel. **Only entrance-pair channels get `M_l`.**
-Every other channel — every exit channel — uses the ordinary R-matrix
-`sqrt(2 P)`. The entrance vertex therefore carries *no* penetrability, and the
-exit vertex carries the usual `sqrt(2 P_c) gamma_c`.
+This is the plane-wave surface form; the interior ($r < R$) contribution is
+neglected. `M_boundary` sets the boundary value `B`:
 
-In the code, `M_l` is `MRMModel._form_factor`; the derivative `dj_l/drho` is
-taken by a forward finite difference (step `1e-6`), matching the reference
-notebook.
+| `M_boundary` | `B` |
+|---|---|
+| `onshell` (default) | `S_l(E) + i Θ(E) P_l(E)`, Barker-invariant (Tribble (2014) Eq. 2.79) |
+| `lowest-level` | `S_l` at the lowest level of the `J^pi` group; warns that it breaks Barker invariance |
+| `ref-level` | `S_l` at the level flagged `boundary_level: true`; warns that it breaks Barker invariance |
+| `per-level` | `S_l` at each level's own energy (ApJ **777**, 143 (2013), Eqs. 14-15), Brune only. Valid for isolated levels; on interfering groups it warns that the fitted parameters are not observable ones |
 
-## Coherence rules and the spin weight
+With `onshell`, formal and Brune modes give the same curve inside the physical
+Brune domain, because the surface factor is level-independent (Brune (2002)
+Eq. 28). The choice of `M_boundary` changes the energy dependence of the
+cross section, which over a wide range the normalization cannot absorb.
 
-The sums in the cross section are not all of the same kind. The coherence
-structure — derived in full in [`docs/SPIN_FORMALISM.md`](../SPIN_FORMALISM.md)
-— is:
+Diagnostic options:
 
-**Coherent** (summed *inside* the modulus, so they interfere):
+- `M_penetrability: false` drops `i P_l` (only with `onshell`). `MRMModel`
+  warns; combining it with `M_coulomb: true` raises an error, and fits
+  (`FitSpec`, `run_fit`) refuse it.
+- `M_coulomb: true` adds the Coulomb external term `C_l` (Tribble (2014)
+  Eq. 2.79; MSB (2017) Eqs. 26-28). It is off by default. `mrmpy fit` and
+  `mrmpy normalize` report `|C_l/M_l|` and warn above `fit: M_coulomb_warn`;
+  a large value puts the plane-wave approximation in question. Read the
+  maximum together with the median, since the maximum can sit at a zero of
+  `M_l`.
+- `form_factor: "frozen"` and `"envelope"` are surrogates for testing the
+  nodes of $M_l$. `MRMModel` warns never to use them for physical parameters.
 
-- levels of one `J^pi` group, through the level matrix `A`;
-- entrance partial waves `l` that share the same entrance channel spin `s`
-  (each carries its own form factor `M_l`).
+`M = 0`, with a warning, where `E + binding_energy <= 0`.
 
-**Incoherent** (separate `|…|^2` terms, added):
+## Coherence and spin weight
 
-- distinct entrance channel spins `s`;
-- distinct exit channels `(l, s)`;
-- distinct `J^pi` groups.
+Levels of one `J^pi` add coherently. Entrance `(l, s)` combinations, exit
+channels and different `J^pi` add incoherently, each with weight `2J+1`
+(MSB (2017) Eq. 34). The constant spin factor of the incident particles is
+part of the dataset normalization. Data integrated over part of the angular
+range are treated as fully integrated and can only be combined with data over
+the same range.
 
-The per-group statistical weight is `(2J+1)` (`MRMModel._spin_weight`). The
-reaction-constant spin-averaging denominator `1/(J_a J_A)` over the incident
-Trojan Horse particle and target is **not** computed — because the cross section
-is in arbitrary units, it is absorbed into the overall reaction normalization
-`norm`.
-
-A **channel is physical** for a group of spin/parity `J^pi` only if the three
-selection rules hold (validated when a pair carries fragment spins/parities):
+If the fragment spins are given, each channel must satisfy
 
 ```
-|I1 - I2| <= s <= I1 + I2            (channel-spin triangle)
-|l - s|   <= J <= l + s              (total-J triangle)
-pi1 · pi2 · (-1)^l = pi(J^pi)        (parity)
+|I1 - I2| <= s <= I1 + I2,    |l - s| <= J <= l + s,    pi1 pi2 (-1)^l = pi
 ```
 
-For the common single-entrance-channel-spin case, all of this collapses to a
-single coherent entrance vertex weighted by `(2J+1)` — the textbook result.
+and odd `l` is excluded for an identical spin-0 pair, whose fragments must
+also have equal parity. The derivation is in
+[the spin formalism](../SPIN_FORMALISM.md).
 
 ## Sub-threshold levels and ANCs
 
-A level can sit **below** a channel's threshold (negative channel energy). Two
-things change there:
+Below a channel's threshold `P_l = 0`, in the level matrix and in `M_l`, and
+`S_l` is the logarithmic derivative of the Whittaker function
+$W_{-\eta_b, l+1/2}$ (Lane & Thomas (1958) Eq. III.4.4).
 
-- **Penetrability.** Below threshold the penetrability can either be set to zero
-  (`closed_channel="zero"`, the usual AZURE2/notebook convention) or analytically
-  continued (`closed_channel="continue"`). The continuation passes an imaginary
-  wave number `k = i·kappa` through the same Coulomb expressions, which makes the
-  combination `S - B + i P` real below threshold.
-- **Shift function.** Below threshold `S_l(E)` is the logarithmic derivative of
-  the Whittaker function `W(kappa r)`, not of the Coulomb functions.
-
-For a bound channel the reduced width relates to the **asymptotic normalization
-coefficient** (ANC). mrmpy exposes the squared ANC through `MRMModel.anc2`,
-computed from the exact Whittaker function:
+For a bound channel the physical reduced width gives the asymptotic
+normalization coefficient through the all-channel Thomas denominator (Brune
+(2002) Eq. 15; MSB (2017) Eqs. 10, 13):
 
 ```
-gamma^2 = (hbar^2 / 2 mu a) · C^2 W(a)^2 / (1 - C^2 ∫_a^∞ W^2 dr)
+C_c^2 = 2 mu_c a_c / hbar^2 * [gamma_c^2 / (1 + sum_c' gamma_c'^2 dS_c'/dE)]
+        / W_{-eta_b, l+1/2}(2 kappa_c a_c)^2
 ```
 
-(here `a` is the channel radius). The post-processing pipeline reports channels
-that are bound for every posterior sample as squared ANCs rather than widths.
+In multi-level `formal` mode the parameters are converted to physical ones
+first. Two conventions are reported: `C^2` (Mukhamedzhanov & Tribble, Phys.
+Rev. C **59**, 3418 (1999), Eqs. 55, 60) and `C~^2` with
+`C~ = l! C / Gamma(l+1+eta_b)` (Tribble (2014) Eq. 2.16).
 
-## Energy resolution smearing
+## Formal and Brune parametrizations
 
-The experimental yield is the model cross section convolved with the detector's
-energy resolution. mrmpy does this **analytically**: the cross section is
-computed on a fixed grid, the grid is interpreted as a piecewise-linear
-function, and the convolution of each linear segment `(a + b·x)` with a Gaussian
-of width `sigma` has a closed form in terms of the normal CDF and PDF. The
-smearing is therefore **exact** (no quadrature error) and fully vectorised. See
-[`smear.smear_gaussian`](08-numerical-internals.md#smearing). Non-standard
-convolutions — several windows summed, or linear extrapolation beyond the grid —
-are supported through the reaction's `smear_limits` / `smear_extrapolate`.
+- `formal` (default): the levels of a group share the boundary constant
+  `B_c = S_c(E_R)` of the lowest level, or of the one flagged
+  `boundary_level`. Only that level's parameters are observable.
+- `brune`: no boundary constants; every energy is an observed resonance energy
+  and every width amplitude is physical (Brune (2002)), as in AZURE2.
+  Recommended for fits, since priors then act on physical quantities.
 
-## Formal vs. Brune parametrization
+`MRMModel.to_physical` and `to_formal` convert between the two (Brune (2002)
+Sec. V, Eqs. 42-46). The conversion to formal parameters exists only where
+Brune's mass matrix is positive definite. Very wide background levels can
+violate this: `to_formal` then refuses and flags the affected levels, whose
+individual widths and ANCs have no physical meaning. The cross section is not
+affected.
 
-mrmpy supports both parametrizations of R-matrix theory:
+## Observed widths
 
-- **`"formal"`** (default): levels in an interference group share the boundary
-  condition `B_c = S_c(E_R)` of the group's *first* level. Only that first
-  level's `(E, gammas)` are physically meaningful; the others are formal
-  R-matrix parameters.
-- **`"brune"`**: the physical parametrization of Brune (2002), as used by
-  AZURE2. There are no boundary constants; **every** level's declared energy is
-  its observed resonance energy and every `gamma` is a physical reduced-width
-  amplitude. This is the recommended mode for MCMC, because priors and posteriors
-  then act on physical quantities.
+```
+Gamma_c = 2 P_c(E_R) gamma_c^2 / (1 + sum_c' gamma_c'^2 dS_c'/dE)
+```
 
-`MRMModel.to_physical` / `to_formal` convert a parameter vector between the two
-modes; the conversion is implemented in [`brune.py`](08-numerical-internals.md#the-brune-transform).
-A secondary `vertex_boundary` switch (Brune only) chooses whether each level's
-THM vertex gets its own boundary (`"per_level"`, default, symmetric) or all
-vertices share the first level's (`"ref"`, which makes the Brune-mode cross
-section exactly equal to formal mode — a useful cross-check).
+`Gamma_c = 0` for a closed channel. For a level that shares its `J^pi` with
+others this is approximate (Lane & Thomas (1958) Eqs. XII.3.3-3.6; Brune
+(2002) Eq. 16), and the value is marked `~` in the tables.
 
-## Relation to conventional R-matrix
+## On-shell observables
 
-mrmpy and a conventional R-matrix code (AZURE2) share the **interior** algebra —
-the level matrix above is the same in both — but differ at the channel surface,
-i.e. in how a channel connects to an observable:
+`Reaction.observable` selects the quantity:
 
-|                         | conventional R-matrix (AZURE2)          | modified R-matrix (mrmpy, THM)                 |
-|-------------------------|------------------------------------------|------------------------------------------------|
-| entrance external fn    | `sqrt(P_in)` + hard-sphere/Coulomb phases | THM transfer form factor `M_l`                 |
-| entrance kinematics     | on-shell                                 | half-off-shell (`p = sqrt(2 mu_in (E + B))`)   |
-| exit external fn        | `sqrt(P_out)` + phases                   | `sqrt(P_out)` (on-shell)                        |
-| amplitude               | collision matrix, `T = delta - U`        | direct, `T ~ sum gamma_f A gamma_i M`          |
-| observable              | on-shell cross section, `1/k_in^2` flux  | HOES cross section (arb. units), `k_f/mu_f` flux |
+| `observable` | quantity | unit |
+|---|---|---|
+| `hoes` (default) | THM cross section | arbitrary |
+| `sigma` | angle-integrated cross section | b |
+| `sfactor` | `S(E) = sigma E exp(2 pi eta)` | MeV b |
+| `dsigma` | differential cross section at a fixed c.m. angle; elastic if entrance = exit | b/sr |
 
-> **Do not cross-check mrmpy against AZURE2 at the cross-section level.** The two
-> codes compute different physical observables (on-shell vs. half-off-shell), so
-> their output cross sections will not agree even when both are correct. What
-> *is* comparable, because it is the shared interior piece, is the R-matrix
-> machinery itself: pole positions, the inverted level matrix, and observed
-> partial widths (with the Thomas correction). mrmpy is validated end to end
-> against an independent, high-precision reference calculation of a real-world
-> published THM data analysis, reproduced in both `formal` and `brune` mode.
+All use the same levels and level matrix. The on-shell ones need the entrance
+fragment spins, since the factor `1/((2I1+1)(2I2+1))` is computed explicitly.
+
+- `sigma` and `sfactor` are incoherent over entrance and exit `(l, s)`. An
+  identical spin-0 entrance pair gives a factor 2 (Hagino & Takigawa, Prog.
+  Theor. Phys. **128**, 1061 (2012), Eq. 2.17 and Appendix B after Eq. B.9).
+- `dsigma` is a Blatt-Biedenharn expansion in which different `J^pi`
+  interfere. Non-elastic reactions follow the AZURE2 per-event convention:
+  a factor 2 for an identical spin-0 entrance pair, so that
+  $\int_{4\pi} (d\sigma/d\Omega)\,d\Omega = \sigma$, and no factor for an
+  identical exit pair.
+- Elastic scattering includes the Coulomb amplitude, with Mott symmetrization
+  for identical spin-0 pairs. As in AZURE2, hard-sphere phase shifts enter
+  only for partial waves that carry a declared level; at $ka \gtrsim 1$ mrmpy
+  warns, and zero-width levels on the missing low-$l$ waves add their
+  hard-sphere scattering.
+
+## Energy resolution and likelihood
+
+The model curve is piecewise-linear between grid points, and its Gaussian
+convolution is done in closed form; `sigma_res` may be piecewise in the source
+energy. For a direct `sfactor` reaction with $\sigma_{\rm res} > 0$, the cross
+section is smeared first and then multiplied by $E e^{2\pi\eta(E)}$ (AZURE2
+Manual Eq. 5), in log-shifted form so that deep sub-barrier values neither
+underflow nor overflow. Details are in [the architecture notes](../ARCHITECTURE.md).
+
+The default likelihood is Gaussian. `likelihood: poisson` is an opt-in counting
+likelihood for purely statistical, count-scaled spectra: it reconstructs counts
+$N_k = \operatorname{round}((Y_k / DY_k)^2)$ with weights $w_k = Y_k / DY_k^2$,
+needs $N_k \ge 1$, and is invalid when background subtraction or systematic
+errors are folded into $DY_k$.
+
+## Comparison with AZURE2
+
+| | AZURE2 | HOES branch | on-shell branch |
+|---|---|---|---|
+| level matrix | Lane-Thomas / Brune | same | same |
+| entrance channel | `sqrt(P)` and phases | `M_l`, half off shell | `sqrt(P)`, phases in `dsigma` |
+| exit channel | `sqrt(P)` and phases | `sqrt(P)` | `sqrt(P)`, phases in `dsigma` |
+| flux factor | `1/k_in^2` | `1` (`k_f/mu_f` with `exit_momentum`) | `1/k_in^2` |
+
+A HOES curve does not agree with AZURE2 output even when both are right: they
+are different observables. Level energies, the level matrix and the observed
+widths can be compared. The on-shell branch can be compared directly.
 
 ## References
 
-- A. M. Mukhamedzhanov et al., *Trojan Horse as an indirect technique in nuclear
-  astrophysics*, J. Phys. G **35**, 014016 (2008) — the HOES cross section.
-- A. M. Mukhamedzhanov, *Theory of deuteron stripping: from surface integrals to
-  a generalized R-matrix approach*, Phys. Rev. C **84**, 044616 (2011) — the full
-  spin/channel-spin generalized-R-matrix amplitude.
-- M. La Cognata et al., *Trojan Horse applications in nuclear astrophysics*,
-  ApJ **708**, 796 (2010) — an applications paper stating the operative
-  cross-section formula with spins.
-- C. R. Brune, *Alternative parametrization of R-matrix theory*, Phys. Rev. C
-  **66**, 044611 (2002) — the physical parametrization behind `parametrization="brune"`.
-
-For how these map onto the code, see [`docs/SPIN_FORMALISM.md`](../SPIN_FORMALISM.md)
-(coherence rules and the `(2J+1)` weight, with equation numbers) and
-[The model engine](04-model-engine.md).
-
----
-
-[← Wiki home](HOME.md) · [Next: Installation & quick start →](02-installation-and-quickstart.md)
+- Brune (2002): C. R. Brune, Phys. Rev. C **66**, 044611 (2002).
+- Lane & Thomas (1958): A. M. Lane & R. G. Thomas, Rev. Mod. Phys. **30**, 257 (1958).
+- Mukhamedzhanov (2011): A. M. Mukhamedzhanov, Phys. Rev. C **84**, 044616 (2011).
+- MSB (2017): A. M. Mukhamedzhanov, Shubhchintak & C. A. Bertulani, Phys. Rev. C **96**, 045804 (2017).
+- Tribble (2014): R. E. Tribble et al., Rep. Prog. Phys. **77**, 106901 (2014).
+- A. M. Mukhamedzhanov et al., J. Phys. G **35**, 014016 (2008).
+- ApJ **708**, 796 (2010); ApJ **723**, 1512 (2010); ApJ **777**, 143 (2013).

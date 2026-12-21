@@ -5,10 +5,11 @@ verb per artifact rather than one verb overloading all three:
 
 * :func:`import_azure2_project` (CLI: ``mrmpy import-azure2 project.azr``)
   reads the AZURE2 **project file** (``.azr``) and builds/refreshes a case
-  YAML's ``pairs:``, ``levels:`` (``J^pi`` and energy only) and
-  ``reaction.entrance``/``reaction.exit``. This is the only place pair
-  kinematics and the level list come from -- ``parameters.out`` does not
-  carry them, and a ``.h5`` posterior chain carries no labels at all.
+  YAML's ``pairs:``, ``levels:`` (``J^pi`` and energy only) and the first
+  declared reaction's ``entrance``/``exit`` (``reactions[0].entrance``/
+  ``reactions[0].exit``). This is the only place pair kinematics and the
+  level list come from -- ``parameters.out`` does not carry them, and a
+  ``.h5`` posterior chain carries no labels at all.
 
 * :func:`update_config_from_azure2` (CLI: ``mrmpy update-par-azr2out
   parameters.out case.yaml``) transcribes AZURE2's *physical* (Brune)
@@ -19,13 +20,17 @@ verb per artifact rather than one verb overloading all three:
   If a matched level has no ``widths:`` key yet, one is inserted.
 
 * :func:`update_config_from_mcmc_chain` (CLI: ``mrmpy update-par-azr2mcmc
-  chain.h5 case.yaml``) copies an AZURE2+emcee posterior chain's marginal
-  mean/std per column into the corresponding YAML parameter's ``prior:
-  {normal: [mean, std]}``. The ``.h5`` file itself carries no column
+  chain.h5 case.yaml``) copies a ``pyazr`` RWA (``params_rwa``) emcee
+  posterior chain's marginal mean/std per column into the corresponding
+  YAML parameter's ``prior: {normal: [mean, std]}``. It requires
+  ``model.parametrization: brune`` and ``model.energy_frame: excitation``
+  and expects Brune excitation energies (MeV) and reduced-width
+  amplitudes (``MeV^(1/2)``) -- **not** BRICK or AZURE2
+  observed-width chains (``+/-Gamma`` in eV / ANCs ``+/-C`` in
+  ``fm^(-1/2)``). The ``.h5`` file itself carries no column
   labels (they are an AZURE2-side artifact); give them explicitly with
   ``--labels`` or best-effort reconstruct them from the project file with
-  ``--azr`` (recommended together with ``--parameters`` to also resolve
-  each width's ``l``/``s``). The chain's columns are the fit's floated
+  ``--azr``. The chain's columns are the fit's floated
   variables, level by level in ``.azr`` **file order** (not re-sorted --
   reading a chain always requires the same ``.azr`` that produced it, so
   its on-disk order is the authoritative source AZURE2 itself walked to
@@ -51,17 +56,24 @@ replacement) already used by :func:`update_config_from_azure2`.
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
+import warnings
 from fractions import Fraction
 from typing import NamedTuple
 
+import numpy as np
 import yaml
 
-from .channels import parse_jpi
+from ._yamledit import (LEVEL_TOL, TargetExistsError, _child, _child_kv,
+                        _indent_of, _line_start, _span, apply_edits,
+                        write_text_atomic)
+from .channels import level_interferes, parse_jpi
 
 _HEADER = re.compile(
-    r"J\s*=\s*([\d.]+)\s*([+-])\s+E_level\s*=\s*(-?[\d.]+)\s*MeV")
+    r"J\s*=\s*([\d.]+)\s*([+-])\s+E_level\s*=\s*"
+    r"(-?[\d.]+(?:[eE][-+]?\d+)?)\s*MeV")
 _CHANNEL = re.compile(
     r"R\s*=\s*(\d+)\s+l\s*=\s*(\d+)\s+s\s*=\s*([\d.]+)"
     r".*?g_int\s*=\s*(-?[\d.]+(?:[eE][-+]?\d+)?)")
@@ -78,7 +90,6 @@ CHANNEL_INDEX = 5             # R: pair index; ALSO the entrance(1)/exit(2)
                               # role when exactly 2 pairs are declared
 LEVEL_INDEX_INDEX = 8         # constant across every row of one level,
                               # increments once per level in file order --
-                              # not named in the reviewed column list but
                               # required to group rows into levels (see
                               # parse_azr_levels); confirmed empirically
                               # against a real .azr project file
@@ -91,22 +102,146 @@ WIDTH_FIXED_INDEX = 10        # 1 = width fixed, 0 = floated -- this *is*
                               # levels taken in .azr file order (see
                               # azure2_mcmc_labels)
 WIDTH_INDEX = 11              # g_int-ish starting value for this channel row
-SEPARATION_ENERGY_INDEX = 22  # confirmed against real S_n/S_alpha(18O)
+A1_INDEX = 17                 # pair mass numbers and charges
+A2_INDEX = 18
+Z1_INDEX = 19
+Z2_INDEX = 20
+SEPARATION_ENERGY_INDEX = 22  # confirmed against real S_n/S_alpha
                               # values; column 21 is a compound-nucleus-
                               # wide reference AZURE2 uses internally and
                               # is NOT the per-pair separation energy --
                               # never parse it
 CHANNEL_RADIUS_INDEX = 27
 
-# .azr <segmentsData> row indices -- parsed only insofar as needed to
-# *skip* dataset-normalization columns; mrmpy never imports these (direct-
-# data AZURE2 normalizations have no THM/mrmpy counterpart)
-DATA_INCLUDE_INDEX = 0
-DATA_IN_CHANNEL_INDEX = 1
-DATA_OUT_CHANNEL_INDEX = 2
-DATA_NORM_FACTOR_INDEX = 8
-DATA_VARY_NORM_INDEX = 9
-DATA_FILEPATH_INDEX = 11
+# ---------------------------------------------------------------------------
+# AME2020 atomic masses (in unified atomic mass units, u)
+# Wang et al., Chinese Physics C 45, 030003 (2021).
+# Keyed by (Z, A); covers light/medium stable and key astrophysical nuclides
+# from n, p, d, t, 3He, 4He through Ca (Z = 0..20) plus 44Ti, 56Fe, 56Ni.
+# ---------------------------------------------------------------------------
+_AME2020_ATOMIC_MASS: dict[tuple[int, int], float] = {
+    # Z = 0 (n)
+    (0, 1): 1.00866492,
+    # Z = 1 (H)
+    (1, 1): 1.00782503,
+    (1, 2): 2.01410178,
+    (1, 3): 3.01604928,
+    # Z = 2 (He)
+    (2, 3): 3.01602932,
+    (2, 4): 4.00260325,
+    (2, 6): 6.01888589,
+    # Z = 3 (Li)
+    (3, 6): 6.01512289,
+    (3, 7): 7.01600343,
+    (3, 8): 8.02248624,
+    # Z = 4 (Be)
+    (4, 7): 7.01692871,
+    (4, 8): 8.00530510,
+    (4, 9): 9.01218307,
+    (4, 10): 10.01353469,
+    # Z = 5 (B)
+    (5, 8): 8.02460732,
+    (5, 10): 10.01293695,
+    (5, 11): 11.00930536,
+    (5, 12): 12.01435210,
+    # Z = 6 (C)
+    (6, 11): 11.01143360,
+    (6, 12): 12.0,
+    (6, 13): 13.00335484,
+    (6, 14): 14.00324199,
+    # Z = 7 (N)
+    (7, 12): 12.01861320,
+    (7, 13): 13.00573861,
+    (7, 14): 14.00307400,
+    (7, 15): 15.00010890,
+    (7, 16): 16.00610170,
+    # Z = 8 (O)
+    (8, 14): 14.00859636,
+    (8, 15): 15.00306562,
+    (8, 16): 15.99491462,
+    (8, 17): 16.99913176,
+    (8, 18): 17.99915961,
+    (8, 19): 19.00357797,
+    # Z = 9 (F)
+    (9, 17): 17.00209524,
+    (9, 18): 18.00093770,
+    (9, 19): 18.99840316,
+    (9, 20): 19.99998125,
+    # Z = 10 (Ne)
+    (10, 18): 18.00570821,
+    (10, 19): 19.00188091,
+    (10, 20): 19.99244018,
+    (10, 21): 20.99384669,
+    (10, 22): 21.99138511,
+    # Z = 11 (Na)
+    (11, 21): 20.99765521,
+    (11, 22): 21.99443742,
+    (11, 23): 22.98976928,
+    # Z = 12 (Mg)
+    (12, 23): 22.99412377,
+    (12, 24): 23.98504170,
+    (12, 25): 24.98583698,
+    (12, 26): 25.98259297,
+    # Z = 13 (Al)
+    (13, 25): 24.99042831,
+    (13, 26): 25.98689186,
+    (13, 27): 26.98153841,
+    # Z = 14 (Si)
+    (14, 27): 26.98670469,
+    (14, 28): 27.97692653,
+    (14, 29): 28.97649466,
+    (14, 30): 29.97377014,
+    # Z = 15 (P)
+    (15, 30): 29.97831349,
+    (15, 31): 30.97376200,
+    # Z = 16 (S)
+    (16, 31): 30.97955701,
+    (16, 32): 31.97207117,
+    (16, 33): 32.97145891,
+    (16, 34): 33.96786700,
+    (16, 36): 35.96708071,
+    # Z = 17 (Cl)
+    (17, 35): 34.96885268,
+    (17, 37): 36.96590260,
+    # Z = 18 (Ar)
+    (18, 36): 35.96754511,
+    (18, 38): 37.96273211,
+    (18, 40): 39.96238312,
+    # Z = 19 (K)
+    (19, 39): 38.96370649,
+    (19, 40): 39.96399817,
+    (19, 41): 40.96182526,
+    # Z = 20 (Ca)
+    (20, 40): 39.96259086,
+    (20, 42): 41.95861783,
+    (20, 43): 42.95876644,
+    (20, 44): 43.95548156,
+    (20, 46): 45.95368773,
+    (20, 48): 47.95252276,
+    # Key heavier astrophysical nuclides (Ti, Fe, Ni)
+    (22, 44): 43.95968995,
+    (26, 56): 55.93493554,
+    (28, 56): 55.94212781,
+}
+
+
+def ame2020_mass(z: int, a: int) -> float:
+    """Return the AME2020 atomic mass in u for nuclide ``(z, a)``
+    (Wang et al., *Chinese Physics C* **45**, 030003 (2021)).
+
+    Falls back to integer ``float(a)`` with a :class:`UserWarning` when
+    ``(z, a)`` is not present in the built-in table.
+    """
+    mass = _AME2020_ATOMIC_MASS.get((int(z), int(a)))
+    if mass is not None:
+        return mass
+    warnings.warn(
+        f"isotope (Z={int(z)}, A={int(a)}) is not in mrmpy's built-in "
+        f"AME2020 mass table; falling back to integer mass number "
+        f"{float(a):g} u -- edit mass1/mass2 in the generated YAML to "
+        "exact AME2020 atomic masses before running precision calculations.",
+        UserWarning, stacklevel=2)
+    return float(a)
 
 
 class Azure2Level:
@@ -121,7 +256,10 @@ class Azure2Level:
         self.parity = parity
         self.energy_str = energy_str
         self.energy = float(energy_str)
-        # channels: list of (l, s, g_int_str)
+        # channels: list of (R, l, s, g_int_str) -- R is AZURE2's own pair
+        # index, kept (not discarded) so channels can be attributed to the
+        # correct YAML pair by R rather than by position in this list (see
+        # _pair_for_r_via_map / _match_channels)
         self.channels = channels
 
 
@@ -139,9 +277,15 @@ def parse_parameters_out(path) -> list[Azure2Level]:
                 levels.append(cur)
                 continue
             c = _CHANNEL.search(line)
-            if c is not None and cur is not None:
+            if c is not None:
+                if cur is None:
+                    raise ValueError(
+                        f"{path}: channel row before any 'J = ... "
+                        f"E_level = ... MeV' header -- unparsed level "
+                        f"header? line: {line!r}")
                 cur.channels.append(
-                    (int(c.group(2)), float(c.group(3)), c.group(4)))
+                    (int(c.group(1)), int(c.group(2)), float(c.group(3)),
+                     c.group(4)))
     if not levels:
         raise ValueError(f"{path}: no AZURE2 level blocks found "
                          "(expected 'J = ... E_level = ... MeV' headers)")
@@ -158,6 +302,19 @@ class AzrPair(NamedTuple):
     z2: int
     radius: float
     separation_energy: float
+
+
+def _azr_level_rows(path, min_cols):
+    """Whitespace-split rows of a ``.azr`` ``<levels>`` block that have at
+    least ``min_cols`` columns."""
+    with open(path) as f:
+        text = f.read()
+    m = _LEVELS_BLOCK.search(text)
+    if m is None:
+        raise ValueError(f"{path}: no <levels>...</levels> block found "
+                         "(not an AZURE2 .azr project file)")
+    rows = (line.split() for line in m.group(1).splitlines())
+    return [tok for tok in rows if len(tok) >= min_cols]
 
 
 def parse_azr_pairs(path) -> dict[int, AzrPair]:
@@ -177,22 +334,14 @@ def parse_azr_pairs(path) -> dict[int, AzrPair]:
 
     Returns ``{R: AzrPair}`` in first-seen (AZURE2 pair) order.
     """
-    with open(path) as f:
-        text = f.read()
-    m = _LEVELS_BLOCK.search(text)
-    if m is None:
-        raise ValueError(f"{path}: no <levels>...</levels> block found "
-                         "(not an AZURE2 .azr project file)")
     pairs: dict[int, AzrPair] = {}
-    for line in m.group(1).splitlines():
-        tok = line.split()
-        if len(tok) < 28:
-            continue
+    for tok in _azr_level_rows(path, CHANNEL_RADIUS_INDEX + 1):
         R = int(tok[CHANNEL_INDEX])
         if R in pairs:
             continue
-        pairs[R] = AzrPair(a1=int(tok[17]), a2=int(tok[18]),
-                           z1=int(tok[19]), z2=int(tok[20]),
+        pairs[R] = AzrPair(a1=int(round(float(tok[A1_INDEX]))),
+                           a2=int(round(float(tok[A2_INDEX]))),
+                           z1=int(tok[Z1_INDEX]), z2=int(tok[Z2_INDEX]),
                            radius=float(tok[CHANNEL_RADIUS_INDEX]),
                            separation_energy=float(
                                tok[SEPARATION_ENERGY_INDEX]))
@@ -230,18 +379,9 @@ def parse_azr_levels(path) -> list[AzrLevel]:
     incrementing once per level in file order (confirmed against a real
     ``.azr`` project file).
     """
-    with open(path) as f:
-        text = f.read()
-    m = _LEVELS_BLOCK.search(text)
-    if m is None:
-        raise ValueError(f"{path}: no <levels>...</levels> block found "
-                         "(not an AZURE2 .azr project file)")
     levels: dict[int, dict] = {}
     order: list[int] = []
-    for line in m.group(1).splitlines():
-        tok = line.split()
-        if len(tok) < WIDTH_INDEX + 1:
-            continue
+    for tok in _azr_level_rows(path, WIDTH_INDEX + 1):
         idx = int(tok[LEVEL_INDEX_INDEX])
         if idx not in levels:
             levels[idx] = dict(
@@ -262,96 +402,378 @@ def parse_azr_levels(path) -> list[AzrLevel]:
 # ---------------------------------------------------------------------------
 # YAML node helpers (character-level, comment-preserving edits)
 # ---------------------------------------------------------------------------
-def _child(mapping, key):
-    """Value node for ``key`` in a compose()d MappingNode, or None."""
-    if not isinstance(mapping, yaml.MappingNode):
-        return None
-    for k, v in mapping.value:
-        if k.value == key:
-            return v
-    return None
+_NO_VALUE_MSG = "line {line}: mapping has no 'value:' key"
+#: float matching tolerance for channel spin ``s`` and pair channel radius
+_MATCH_TOL = 1e-6
 
 
-def _child_kv(mapping, key):
-    """``(key_node, value_node)`` for ``key`` in a MappingNode, or
-    ``(None, None)``."""
-    if not isinstance(mapping, yaml.MappingNode):
-        return None, None
-    for k, v in mapping.value:
-        if k.value == key:
-            return k, v
-    return None, None
-
-
-def _span(node):
-    """(start, end) character offsets of a node in the source."""
-    return node.start_mark.index, node.end_mark.index
-
-
-def _line_start(text, index):
-    """Character offset of the start of the line containing ``index``."""
-    return text.rfind("\n", 0, index) + 1
-
-
-def _indent_of(text, index):
-    """Leading whitespace of the line containing ``index``."""
-    start = _line_start(text, index)
-    line = text[start:text.index("\n", start) if "\n" in text[start:]
-                else len(text)]
-    return line[:len(line) - len(line.lstrip(" "))]
-
-
-def _value_and_prior_nodes(node):
+def _prior_nodes(node, kind):
     """For an ``energy``/``width`` value that is either a bare scalar or a
-    ``{value:, prior: {normal: [mean, sigma]}}`` mapping, return
-    ``(value_node, prior_mean_node_or_None, prior_sigma_node_or_None)``."""
+    ``{value:, prior: {<kind>: [a, b]}}`` mapping, return ``(value_node,
+    a_node_or_None, b_node_or_None)``; ``kind`` is ``"normal"`` (mean,
+    sigma) or ``"uniform"`` (lo, hi)."""
     if isinstance(node, yaml.ScalarNode):
         return node, None, None
     value_node = _child(node, "value")
-    prior_mean = prior_sigma = None
+    if value_node is None:
+        raise ValueError(_NO_VALUE_MSG.format(line=node.start_mark.line + 1))
+    a = b = None
     prior = _child(node, "prior")
-    normal = _child(prior, "normal") if prior is not None else None
-    if isinstance(normal, yaml.SequenceNode) and len(normal.value) == 2:
-        prior_mean, prior_sigma = normal.value
-    return value_node, prior_mean, prior_sigma
+    pair = _child(prior, kind) if prior is not None else None
+    if isinstance(pair, yaml.SequenceNode) and len(pair.value) == 2:
+        a, b = pair.value
+    return value_node, a, b
 
 
-def _prior_bounds_nodes(node):
-    """Like :func:`_value_and_prior_nodes`, but for a ``uniform`` prior:
-    returns ``(value_node, lo_node_or_None, hi_node_or_None)``."""
-    if isinstance(node, yaml.ScalarNode):
-        return node, None, None
-    value_node = _child(node, "value")
-    lo = hi = None
-    prior = _child(node, "prior")
-    uniform = _child(prior, "uniform") if prior is not None else None
-    if isinstance(uniform, yaml.SequenceNode) and len(uniform.value) == 2:
-        lo, hi = uniform.value
-    return value_node, lo, hi
+def _prior_text(a, b):
+    """``, prior: {normal: [a, b]}`` text (``a``, ``b`` already formatted)
+    to insert after a value node."""
+    return f", prior: {{normal: [{a}, {b}]}}"
 
 
-def _match_channels(width_meta, az_channels):
+def _jpi_matches(jpi_str, J, parity):
+    """Whether a YAML ``jpi`` string has spin ``J`` and (when it states
+    one) parity ``parity``."""
+    jval, jpar = parse_jpi(jpi_str)
+    return jval == J and (jpar is None or jpar == parity)
+
+
+def _levels_within(levels_node, jpi_ok, energy, tol):
+    """Yield ``(distance, index, level_node)`` in document order for each
+    YAML level whose ``jpi`` string satisfies ``jpi_ok`` and whose energy is
+    within ``tol`` of ``energy``."""
+    for i, lv in enumerate(levels_node.value):
+        if not jpi_ok(_child(lv, "jpi").value):
+            continue
+        e_node = _prior_nodes(_child(lv, "energy"), "normal")[0]
+        de = abs(float(e_node.value) - energy)
+        if de <= tol:
+            yield de, i, lv
+
+
+def _closest_unused_level(levels_node, jpi_ok, energy, tol, used):
+    """``(index, level_node)`` of the closest YAML level (by ``jpi_ok`` and
+    energy within ``tol``) whose index is not in ``used``, or ``None``."""
+    best, best_de = None, tol
+    for de, i, lv in _levels_within(levels_node, jpi_ok, energy, tol):
+        if i not in used and de <= best_de:
+            best, best_de = (i, lv), de
+    return best
+
+
+def _pair_to_r_map(pair_names):
+    """``{pair_name: R}``, ASSUMING the YAML's declared ``pairs:`` order
+    matches AZURE2's own pair index ``R`` (position ``i`` -> ``R = i +
+    1``) -- true whenever the pairs were transcribed via ``mrmpy
+    import-azure2`` and not manually reordered afterwards. Used to
+    disambiguate :func:`_match_channels`/:func:`_pair_for_r_via_map` by ``R``
+    rather than by list position."""
+    return {name: i + 1 for i, name in enumerate(pair_names)}
+
+
+def _pair_for_r_via_map(r, pair_to_r):
+    """AZURE2 pair index ``R`` -> the YAML pair name, via the resolved
+    ``pair_to_r`` mapping in effect (positional by default, or exact
+    when ``azr=`` was given -- see :func:`_pair_to_r_map_from_azr`).
+    Works with whichever mapping the caller resolved, rather than
+    always assuming the purely positional one; raises rather than
+    silently guessing when ``r`` cannot be resolved."""
+    r_to_pair = {v: k for k, v in pair_to_r.items()}
+    if r not in r_to_pair:
+        raise ValueError(
+            f"parameters.out channel R={r} has no corresponding pair in "
+            f"the resolved R<->pair mapping ({pair_to_r}) -- check "
+            "parameters.out for a stray/mislabelled channel row, or that "
+            "every R AZURE2 uses has a corresponding YAML pair (reorder "
+            "pairs: to match AZURE2's R numbering, add the missing pair, "
+            "or pass azr= / --azr to resolve R exactly from the project "
+            "file).")
+    return r_to_pair[r]
+
+
+def _match_channels(width_meta, az_channels, pair_to_r):
     """Align each YAML width to an AZURE2 channel.
 
-    ``width_meta`` is ``[(l, s_or_None), ...]`` per YAML width;
-    ``az_channels`` is the level's ``[(l, s, g_str), ...]``.  Returns a
-    list, one entry per width: the matching ``g_str`` or None.  Matches on
-    ``l`` (and ``s`` when the YAML gives it), consuming AZURE2 rows in
-    order so several same-``l`` channels map by position."""
+    ``width_meta`` is ``[(l, s_or_None, pair_name_or_None), ...]`` per
+    YAML width; ``az_channels`` is the level's ``[(R, l, s, g_str),
+    ...]``; ``pair_to_r`` is :func:`_pair_to_r_map`'s ``{pair_name: R}``.
+    Returns a list, one entry per width: the matching ``g_str`` or None.
+    Matches on AZURE2's own pair index ``R`` (via the width's declared
+    ``pair:``, when resolvable through ``pair_to_r``) and ``l`` (and
+    ``s`` when the YAML gives it) -- **not** on list position, which
+    would silently misattribute a channel whenever two pairs share an
+    ``l`` and parameters.out doesn't happen to list them in the YAML's
+    pair order. Falls back to matching by
+    ``l``/``s`` alone, consuming rows in file order, only when the
+    width's pair name isn't in ``pair_to_r`` at all (an unrelated config
+    problem, not this function's to diagnose)."""
     used = [False] * len(az_channels)
     out = []
-    for wl, ws in width_meta:
+    for wl, ws, wpair in width_meta:
+        want_r = pair_to_r.get(wpair)
         g = None
-        for i, (al, as_, gi) in enumerate(az_channels):
+        for i, (ar, al, as_, gi) in enumerate(az_channels):
             if used[i] or al != wl:
                 continue
-            if ws is not None and abs(ws - as_) > 1e-6:
+            if want_r is not None and ar != want_r:
+                continue
+            if ws is not None and abs(ws - as_) > _MATCH_TOL:
                 continue
             used[i] = True
             g = gi
             break
         out.append(g)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Closing the R<->pair positional-assumption hole.  _pair_to_r_map above
+# is only ever a POSITIONAL GUESS (pairs: declared in the same order as
+# AZURE2's own R numbering); reordering pairs: by hand silently swaps which
+# g_int values land on which pair with no error and no warning, since
+# pairs: order is inert everywhere else in the schema.  Two independent
+# mitigations:
+#
+# * _pair_to_r_map_from_azr builds an EXACT R->pair map from a .azr's own
+#   per-pair kinematics (no positional assumption at all) when one is
+#   given (--azr).
+# * _check_positional_pair_mapping cross-checks the positional guess
+#   against the only independent signal parameters.out itself carries --
+#   each R's declared (l, s) channels vs. what the YAML's OWN widths:
+#   already say that pair uses -- refusing on a genuine mismatch (positive
+#   evidence the guess is wrong) and warning only when the R<->pair
+#   assignment is genuinely AMBIGUOUS: when more than one bijection of R
+#   values to pair names is consistent with the observed l-sets
+#   (parameters.out carries only (R, l, s, g_int), with no further signal
+#   to pick among several consistent assignments without a .azr). Merely
+#   sharing an l somewhere in their widths: is not enough to warn -- two
+#   pairs whose l-sets overlap can still be uniquely resolved if the
+#   observed per-R l-sets don't support more than one consistent
+#   assignment between them.
+# ---------------------------------------------------------------------------
+def _yaml_pair_kinematics(pairs_node, pair_names):
+    """``{pair_name: {mass1, mass2, z1, z2, radius}}`` from the YAML's
+    declared ``pairs:`` block (raw node values, as floats/ints)."""
+    out = {}
+    for name in pair_names:
+        node = _child(pairs_node, name)
+        if node is None:
+            continue
+        m1 = _child(node, "mass1")
+        m2 = _child(node, "mass2")
+        z1 = _child(node, "z1")
+        z2 = _child(node, "z2")
+        rad = _child(node, "radius")
+        if None in (m1, m2, z1, z2, rad):
+            continue
+        out[name] = dict(mass1=float(m1.value), mass2=float(m2.value),
+                         z1=int(float(z1.value)), z2=int(float(z2.value)),
+                         radius=float(rad.value))
+    return out
+
+
+def _pair_to_r_map_from_azr(azr_pairs, pairs_node, pair_names, config, azr):
+    """Exact ``{pair_name: R}``, built from a ``.azr``'s own per-pair
+    kinematics (:func:`parse_azr_pairs`'s ``{R: AzrPair}``) matched
+    against the YAML's declared ``pairs:`` kinematics -- no positional
+    assumption when *building* the map.
+
+    Matches on ``(z1, z2)`` (exact -- always integers) and mass number
+    (``round(mass1)``/``round(mass2)``, since a YAML pair's ``mass1``/
+    ``mass2`` may have been hand-edited from AZURE2's integer mass
+    numbers to the real isotope mass in amu -- these round to the
+    nearest mass number), with the channel radius as a tie-breaker for
+    the rare case of more than one candidate. Refuses (before any edit
+    is applied) if the two files' pairs cannot be reconciled
+    one-to-one, since a wrong or partial reconciliation would silently
+    swap pairs.
+
+    Having built the exact map, this ALSO refuses (rather than silently
+    using it) if it disagrees with the plain positional reading of
+    ``pairs:`` (:func:`_pair_to_r_map`) -- i.e. if ``pairs:`` is not
+    declared in the same order as this ``.azr``'s own R numbering. This
+    is deliberately conservative: ``pairs:`` order carries no meaning
+    anywhere else in the schema (reactions/widths resolve pairs by
+    name), so a file where the exact and positional maps disagree is, by
+    construction, exactly the failure mode this whole function exists to
+    close (a hand-reordered ``pairs:`` block) -- surfacing that loudly
+    and asking the user to reorder ``pairs:`` to match is safer than
+    silently applying a mapping that differs from what a plain reading
+    of the file would suggest, even though the exact map is right."""
+    yaml_kin = _yaml_pair_kinematics(pairs_node, pair_names)
+    pair_to_r, problems = {}, []
+    used_r = set()
+    for name in pair_names:
+        kin = yaml_kin.get(name)
+        if kin is None:
+            problems.append(f"{name!r}: no mass1/mass2/z1/z2/radius "
+                            "declared in the YAML's pairs: block")
+            continue
+        key = (round(kin["mass1"]), round(kin["mass2"]), kin["z1"], kin["z2"])
+        candidates = [r for r, ap in azr_pairs.items()
+                     if (ap.a1, ap.a2, ap.z1, ap.z2) == key]
+        if len(candidates) > 1:
+            close = [r for r in candidates
+                    if abs(azr_pairs[r].radius - kin["radius"]) < _MATCH_TOL]
+            candidates = close if len(close) == 1 else candidates
+        if len(candidates) != 1:
+            problems.append(
+                f"{name!r} (mass1={kin['mass1']:g}, mass2={kin['mass2']:g}, "
+                f"z1={kin['z1']}, z2={kin['z2']}, radius={kin['radius']:g}) "
+                f"matched {len(candidates)} .azr pair(s) "
+                f"(R={candidates}), not exactly one")
+            continue
+        r = candidates[0]
+        if r in used_r:
+            problems.append(f"{name!r} matched R={r}, already claimed by "
+                            "another YAML pair")
+            continue
+        used_r.add(r)
+        pair_to_r[name] = r
+    if problems or len(pair_to_r) != len(azr_pairs):
+        raise ValueError(
+            f"{config}: could not reconcile its 'pairs:' kinematics "
+            f"(mass1/mass2/z1/z2/radius) one-to-one with {azr}'s own "
+            f"per-pair kinematics ({len(azr_pairs)} R declared there) -- "
+            + "; ".join(problems if problems else
+                        [f"only {len(pair_to_r)}/{len(azr_pairs)} R "
+                         "matched"])
+            + ". Fix the YAML's pairs: kinematics to match the .azr "
+            "exactly, or drop --azr to fall back to the positional "
+            "mapping (cross-checked against parameters.out's declared "
+            "l/s per R where possible).")
+
+    positional = _pair_to_r_map(pair_names)
+    if pair_to_r != positional:
+        order = sorted(pair_to_r, key=pair_to_r.get)
+        raise ValueError(
+            f"{config}: 'pairs:' is declared in the order {pair_names}, "
+            f"but {azr}'s own per-pair kinematics resolve R in the "
+            f"order {order} -- pairs: does NOT match this .azr's R "
+            "numbering (e.g. it was reordered by hand since import). "
+            "mrmpy could silently use the exact mapping derived above, "
+            "but refuses instead: pairs: order is meaningless everywhere "
+            "else in the schema, so a mismatch here is exactly the "
+            "silent-corruption failure mode this check exists to close. "
+            f"Reorder pairs: to {order} to match this .azr, then re-run.")
+    return pair_to_r
+
+
+def _widths_ls_by_pair(levels_node):
+    """``{pair_name: {l, ...}}`` gathered from every level's
+    already-declared ``widths:`` in the YAML -- the only independent,
+    file-side signal available to cross-check the positional
+    ``pairs:``<->``R`` assumption against parameters.out's own ``l``
+    per ``R`` (see :func:`_check_positional_pair_mapping`).  Channel
+    spin ``s`` is deliberately not part of this comparison: a YAML
+    ``widths:`` entry very often does not declare an ``s:`` at all
+    (:func:`_match_channels` treats that the same way, as a wildcard,
+    not a mismatch), so requiring it here would false-positive on
+    exactly the common case rather than the reordering this guards
+    against."""
+    out: dict[str, set] = {}
+    for lv in levels_node.value:
+        widths_node = _child(lv, "widths")
+        if widths_node is None:
+            continue
+        for w in widths_node.value:
+            pair_node = _child(w, "pair")
+            l_node = _child(w, "l")
+            if pair_node is None or l_node is None:
+                continue
+            out.setdefault(pair_node.value, set()).add(int(l_node.value))
+    return out
+
+
+def _channels_ls_by_r(az_levels):
+    """``{R: {l, ...}}`` aggregated across every ``parameters.out``
+    channel row, across every level (``s`` dropped -- see
+    :func:`_widths_ls_by_pair`)."""
+    out: dict[int, set] = {}
+    for a in az_levels:
+        for r, l, _s, _g in a.channels:
+            out.setdefault(r, set()).add(l)
+    return out
+
+
+def _check_positional_pair_mapping(pair_names, pair_to_r, az, config,
+                                   levels_node):
+    """Without a ``.azr`` (``azr=`` not given), ``pair_to_r`` is only the
+    POSITIONAL assumption (:func:`_pair_to_r_map`: ``pairs:`` declared in
+    the same order as AZURE2's own ``R`` numbering) -- cross-check it
+    against the only independent signal ``parameters.out`` carries: each
+    ``R``'s declared ``l`` channels vs. what the YAML's OWN ``widths:``
+    already say that pair uses (see :func:`_widths_ls_by_pair` for why
+    ``s`` is not part of this comparison).
+
+    Raises :class:`ValueError` on a genuine mismatch -- positive evidence
+    the positional assumption is wrong for this file (e.g. ``pairs:`` was
+    reordered by hand since the widths were transcribed). Otherwise warns
+    only when the R<->pair assignment is genuinely AMBIGUOUS: when more
+    than one bijection of the involved ``R`` values to pair names is
+    consistent (nonempty ``l`` overlap, the same notion the refusal above
+    uses) with the observed ``l``-sets. Two pairs merely sharing an ``l``
+    somewhere in their widths: is not enough on its own -- e.g. pair A
+    using ``l`` in ``{1, 2}`` and pair B using ``l`` in ``{1, 3}`` still
+    resolves uniquely if the ``R`` each is assigned to has an observed
+    ``l``-set that only one of the two can match; the warning is reserved
+    for cases parameters.out truly cannot discriminate (``(R, l, s,
+    g_int)`` carries no further signal), which a brute-force check over
+    the (2-4 pair) permutations detects directly."""
+    ls_by_r = _channels_ls_by_r(az)
+    ls_by_pair = _widths_ls_by_pair(levels_node)
+
+    for name, r in pair_to_r.items():
+        want = ls_by_pair.get(name)
+        have = ls_by_r.get(r)
+        if not want or not have:
+            continue  # nothing declared on one side yet -- nothing to check
+        if not (want & have):
+            raise ValueError(
+                f"{config}: pairs: entry {name!r} is assumed to be "
+                f"AZURE2 R={r} (positional: pairs: declaration order "
+                "matches AZURE2's own R numbering), but its "
+                f"already-declared widths: use l in {sorted(want)} while "
+                f"parameters.out's R={r} channels use l in "
+                f"{sorted(have)} -- no overlap at all. This is positive "
+                "evidence the positional pairs:<->R assumption is wrong "
+                "for this file (e.g. pairs: was reordered by hand since "
+                "the levels/widths were transcribed); fix the pairs: "
+                "declaration order, or re-run with azr= (CLI: --azr) to "
+                "resolve R from the project file's own per-pair "
+                "kinematics instead of position.")
+
+    # Ambiguity is a property of the whole assignment, not of any one
+    # pair in isolation: only pairs with both sides of the comparison
+    # available (want and have, same skip as the refusal loop above) can
+    # even be checked, and among those, more than one bijection of their
+    # R values onto their names may satisfy the same nonempty-overlap
+    # consistency test used above. A handful of pairs (2-4) makes a
+    # brute-force permutation search entirely adequate.
+    checkable = [name for name in pair_names
+                if ls_by_pair.get(name) and ls_by_r.get(pair_to_r.get(name))]
+    if len(checkable) >= 2:
+        r_values = [pair_to_r[name] for name in checkable]
+        valid_perms = [perm for perm in itertools.permutations(r_values)
+                      if all(ls_by_pair[name] & ls_by_r[r]
+                            for name, r in zip(checkable, perm))]
+        if len(valid_perms) > 1:
+            ambiguous = [name for i, name in enumerate(checkable)
+                        if len({perm[i] for perm in valid_perms}) > 1]
+            pairs_txt = ", ".join(f"{n!r}" for n in ambiguous)
+            warnings.warn(
+                f"{config}: pair(s) {pairs_txt} declare overlapping l "
+                "values in their widths: -- the positional pairs:<->R "
+                "assumption cannot be verified from parameters.out alone "
+                "for them (it carries only (R, l, s, g_int), and more "
+                "than one assignment of R values to these pair names is "
+                "consistent with the observed l-sets). If pairs: has "
+                "ever been reordered since these widths were "
+                "transcribed, g_int values may already be silently "
+                "swapped between these pairs with no error. Re-run with "
+                "azr= (CLI: --azr) to resolve R from the project file's "
+                "own per-pair kinematics and remove the ambiguity.",
+                stacklevel=2)
 
 
 def _jpi_label(J, parity):
@@ -389,14 +811,9 @@ def _pair_names(n_pairs):
 # ---------------------------------------------------------------------------
 # 1. mrmpy import-azure2 project.azr [-o case.yaml] [--force]
 # ---------------------------------------------------------------------------
-class TargetExistsError(FileExistsError):
-    """Raised by :func:`import_azure2_project` when ``out`` exists and
-    ``overwrite`` is not set."""
-
-
 def import_azure2_project(azr, out=None, overwrite=False) -> dict:
     """Build or refresh a case YAML's ``pairs:``, ``levels:`` (``J^pi``,
-    energy) and ``reaction.entrance``/``reaction.exit`` from an AZURE2
+    energy) and the first reaction's ``entrance``/``exit`` from an AZURE2
     project file (``.azr``).
 
     ``out`` defaults to ``azr`` with its extension replaced by
@@ -408,14 +825,14 @@ def import_azure2_project(azr, out=None, overwrite=False) -> dict:
 
     If ``out`` **exists**, ``overwrite`` must be ``True`` (the CLI prompts
     for this; the library raises :class:`TargetExistsError` otherwise). In
-    that case only ``pairs:``, ``levels:`` and
-    ``reaction.entrance``/``reaction.exit`` are touched, at the character
-    level: matched old levels (by ``J^pi``+energy, tolerance ``1e-3``
-    MeV) keep their existing ``widths:`` verbatim; unmatched new levels
-    get zero-placeholder widths; old levels absent from this ``.azr`` are
+    that case only ``pairs:``, ``levels:`` and the first ``reactions:``
+    entry's ``entrance``/``exit`` are touched, at the character level:
+    matched old levels (by ``J^pi``+energy, tolerance ``LEVEL_TOL`` MeV) keep
+    their existing ``widths:`` verbatim; unmatched new levels get
+    zero-placeholder widths; old levels absent from this ``.azr`` are
     dropped and reported. Every other section (``name:``, ``model:``,
-    ``data:``, ``fit:``, ``normalization_anchor:`` and every other
-    ``reaction:`` key) is left byte-for-byte untouched.
+    ``datasets:``, ``fit:``, ``normalization_anchor:`` and every other
+    ``reactions:`` key) is left byte-for-byte untouched.
 
     Returns a summary dict and prints a human-readable report.
     """
@@ -435,8 +852,7 @@ def import_azure2_project(azr, out=None, overwrite=False) -> dict:
                 "entrance+exit (widths are preserved)")
         text, summary = _azr_overwrite(out, az_levels, pairs, names)
 
-    with open(out, "w") as f:
-        f.write(text)
+    write_text_atomic(out, text)
     summary["out"] = out
     _report_import(azr, summary)
     return summary
@@ -447,8 +863,10 @@ def _pairs_block_text(pairs, names, indent="  "):
     for i, nm in enumerate(names):
         p = pairs.get(i + 1)
         if p is not None:
+            m1 = ame2020_mass(p.z1, p.a1)
+            m2 = ame2020_mass(p.z2, p.a2)
             lines.append(
-                f"{indent}{nm}: {{mass1: {p.a1}, mass2: {p.a2}, "
+                f"{indent}{nm}: {{mass1: {m1!r}, mass2: {m2!r}, "
                 f"z1: {p.z1}, z2: {p.z2}, radius: {p.radius:g}, "
                 f"separation_energy: {p.separation_energy:g}}}")
         else:
@@ -474,8 +892,8 @@ def _level_widths_placeholder_lines(level, names, indent="    "):
 def _level_block_lines(level, names, widths_raw=None):
     jpi = _jpi_label(level.J, level.parity)
     lines = [f"  - jpi: {jpi}"]
-    lines.append(f'    group: "{jpi}"    # same-J^pi levels interfere '
-                 "(AZURE2 convention)")
+    lines.append(f"    # interference is automatic: all {jpi} levels "
+                 "interfere (AZURE2 convention)")
     lines.append(f"    energy: {level.energy_str}")
     if widths_raw is not None:
         lines.append(widths_raw.rstrip("\n"))
@@ -498,16 +916,15 @@ def _azr_scaffold(az_levels, pairs, names):
         "THIS.yaml`",
         "# to fill in the real per-channel l/s/value. Everything else is",
         "# a >>> EDIT placeholder: parameters.out/.azr cannot supply the",
-        "# reaction binding energy, the model grid or the data.",
+        "# reaction binding energy, the model grid or the dataset.",
         "",
         "name: AZURE2 import            # >>> EDIT display name",
         "",
         "pairs:",
-        "  # mass1/mass2 are AZURE2 mass numbers (A), not exact atomic",
-        "  # masses -- >>> EDIT to the real isotope masses in amu if "
-        "precision",
-        "  # matters; z1/z2/radius/separation_energy are from the "
-        ".azr project.",
+        "  # mass1/mass2 are AME2020 atomic masses (u) looked up from .azr "
+        "(Z, A)",
+        "  # (Wang et al., Chin. Phys. C 45, 030003 (2021)); z1/z2/radius/",
+        "  # separation_energy are from the .azr project.",
         _pairs_block_text(pairs, names),
         "",
         "levels:",
@@ -516,13 +933,14 @@ def _azr_scaffold(az_levels, pairs, names):
         lines += _level_block_lines(lv, names)
     lines += [
         "",
-        "reaction:",
-        "  # >>> EDIT binding_energy/sigma_res/norm",
-        f"  entrance: {names[0]}",
-        f"  exit: {names[1] if len(names) > 1 else names[0]}",
-        "  binding_energy: 0.0          # THM transferred-particle binding",
-        "  sigma_res: 0.0               # Gaussian resolution (1 sigma, MeV)",
-        "  norm: 1.0",
+        "reactions:",
+        "  - label: main",
+        "    # >>> EDIT binding_energy (must be > 0 MeV for HOES reactions; "
+        "omit for on-shell)",
+        f"    entrance: {names[0]}",
+        f"    exit: {names[1] if len(names) > 1 else names[0]}",
+        "    binding_energy: 0.0        # >>> EDIT: THM transferred-particle "
+        "binding (> 0 MeV)",
         "",
         "model:",
         "  # >>> EDIT the entrance-c.m. e_grid to span your data",
@@ -532,9 +950,15 @@ def _azr_scaffold(az_levels, pairs, names):
         "energies",
         "  parametrization: brune",
         "",
-        "data:",
-        "  # >>> EDIT: a CSV with columns E, Y, DY, or inline E/Y/DY lists",
-        "  file: data/REPLACE_ME.csv",
+        "datasets:",
+        "  - label: main",
+        "    reaction: main",
+        "    # >>> EDIT sigma_res/norm",
+        "    sigma_res: 0.0             # Gaussian resolution (1 sigma, MeV)",
+        "    norm: 1.0",
+        "    data:",
+        "      # >>> EDIT: a CSV with columns E, Y, DY, or inline E/Y/DY",
+        "      file: data/REPLACE_ME.csv",
         "",
     ]
     text = "\n".join(lines)
@@ -548,7 +972,10 @@ def _azr_overwrite(out, az_levels, pairs, names):
     root = yaml.compose(text)
     pairs_node = _child(root, "pairs")
     levels_node = _child(root, "levels")
-    reaction_node = _child(root, "reaction")
+    reactions_node = _child(root, "reactions")
+    reaction_node = (reactions_node.value[0]
+                     if isinstance(reactions_node, yaml.SequenceNode)
+                     and reactions_node.value else None)
     if pairs_node is None or levels_node is None:
         raise ValueError(f"{out}: missing 'pairs:' or 'levels:' block")
 
@@ -565,18 +992,10 @@ def _azr_overwrite(out, az_levels, pairs, names):
     matched, new_only, old_only_idx = [], [], set(range(len(old_levels)))
     lines = []
     for lv in az_levels:
-        best, best_de = None, 1e-3
-        for i, old in enumerate(old_levels):
-            if old_used[i]:
-                continue
-            jpi_node = _child(old, "jpi")
-            jval, jpar = parse_jpi(jpi_node.value)
-            if jval != lv.J or (jpar is not None and jpar != lv.parity):
-                continue
-            ev_node, _, _ = _value_and_prior_nodes(_child(old, "energy"))
-            de = abs(float(ev_node.value) - lv.energy)
-            if de <= best_de:
-                best, best_de = i, de
+        best = _closest_unused_level(
+            levels_node, lambda v, lv=lv: _jpi_matches(v, lv.J, lv.parity),
+            lv.energy, LEVEL_TOL, {i for i, u in enumerate(old_used) if u})
+        best = None if best is None else best[0]
         widths_raw = None
         if best is not None:
             old_used[best] = True
@@ -592,13 +1011,13 @@ def _azr_overwrite(out, az_levels, pairs, names):
                             f"{lv.energy_str}")
         lines += _level_block_lines(lv, names, widths_raw=widths_raw)
     dropped = [f"{_child(old_levels[i], 'jpi').value} @ "
-              f"{_value_and_prior_nodes(_child(old_levels[i], 'energy'))[0].value}"
+              f"{_prior_nodes(_child(old_levels[i], 'energy'), 'normal')[0].value}"
               for i in sorted(old_only_idx)]
     edits.append((*_span(levels_node),
                  _replace_node_block(text, levels_node,
                                      "\n".join(lines))))
 
-    # (c) reaction.entrance / reaction.exit
+    # (c) reactions[0].entrance / reactions[0].exit
     if reaction_node is not None:
         ent = _child(reaction_node, "entrance")
         exi = _child(reaction_node, "exit")
@@ -608,8 +1027,7 @@ def _azr_overwrite(out, az_levels, pairs, names):
             edits.append((*_span(exi),
                          names[1] if len(names) > 1 else names[0]))
 
-    for start, end, repl in sorted(edits, key=lambda e: e[0], reverse=True):
-        text = text[:start] + repl + text[end:]
+    text = apply_edits(text, edits)
 
     summary = dict(created=False, n_levels=len(az_levels), pairs=names,
                    matched=matched, new_levels=new_only, dropped=dropped)
@@ -655,22 +1073,43 @@ _DEFAULT_PRIOR_FRAC = 0.5
 
 
 def update_config_from_azure2(parameters, config, *, out=None,
-                              tol=1e-3, prior_frac=None,
+                              tol=LEVEL_TOL, prior_frac=None,
                               prior_floor=0.0,
-                              energy_prior_sigma=None) -> dict:
+                              energy_prior_sigma=None, azr=None) -> dict:
     """Transcribe AZURE2 ``parameters.out`` into an **existing** case YAML.
 
     ``parameters`` is the AZURE2 ``parameters.out`` path; ``config`` must
     already exist (use :func:`import_azure2_project` first to create it
-    from a ``.azr`` project file). Matching levels are updated in place,
-    at the character level (only the affected numeric literals change):
-    levels are matched by ``J^pi`` and energy to within ``tol`` MeV,
-    channels to AZURE2 ``R`` rows by orbital ``l`` (and channel spin
-    ``s``), falling back to declaration order when several channels share
-    ``l``. A matched level with no ``widths:`` key yet has one inserted,
-    with ``l``/``s`` taken positionally from the YAML's own declared pair
-    order. Only levels in *both* files are touched; anything unmatched on
-    either side is reported, never guessed at.
+    from a ``.azr`` project file); ``config``'s ``model.parametrization``
+    must be ``brune`` -- ``parameters.out`` carries AZURE2's PHYSICAL
+    (Brune) reduced-width amplitudes, and transcribing them into any
+    other parametrization would silently reinterpret them as different
+    physics, so this refuses (before anything is written) otherwise.
+    Matching levels are updated in place, at the character level (only
+    the affected numeric literals change): levels are matched by
+    ``J^pi`` and energy to within ``tol`` MeV, channels to AZURE2 ``R``
+    rows via AZURE2's own pair index ``R``, refusing rather than
+    guessing when an ``R`` has no corresponding declared pair. A matched
+    level with no ``widths:`` key yet has one inserted, with
+    ``pair``/``l``/``s`` taken from AZURE2's ``R``/``l``/``s`` via that
+    same mapping. Only levels in *both* files are touched; anything
+    unmatched on either side is reported, never guessed at.
+
+    ``R``\\ -to-pair resolution: by default (``azr=None``) the YAML's declared
+    ``pairs:`` order is *assumed* to match AZURE2's own ``R`` numbering positionally
+    (true whenever the pairs came from :func:`import_azure2_project` and
+    weren't reordered by hand since) -- this assumption is cross-checked
+    against the only independent signal ``parameters.out`` itself
+    carries (each ``R``'s declared ``(l, s)`` vs. what the YAML's own
+    already-declared ``widths:`` say that pair uses), raising on a
+    detectable mismatch but only warning when it cannot be verified
+    (e.g. two pairs share an ``l``, which ``parameters.out`` alone cannot
+    disambiguate). Passing ``azr=`` (CLI: ``--azr``), the ``.azr``
+    project file the pairs originally came from, resolves ``R`` from
+    that file's own per-pair kinematics instead -- exact, no positional
+    assumption at all; refuses (before anything is written) if the
+    YAML's declared pair kinematics cannot be reconciled one-to-one with
+    the project file's.
 
     Each updated energy/width's prior is updated in place:
 
@@ -709,11 +1148,11 @@ def update_config_from_azure2(parameters, config, *, out=None,
             f"{config} does not exist; create it first with "
             "`mrmpy import-azure2 project.azr -o " + config + "`")
     text, summary = _update_existing(config, az, tol, prior_frac,
-                                     prior_floor, energy_prior_sigma)
+                                     prior_floor, energy_prior_sigma,
+                                     azr=azr)
 
     out = out or config
-    with open(out, "w") as f:
-        f.write(text)
+    write_text_atomic(out, text)
     summary["out"] = out
     _report(config, parameters, summary)
     return summary
@@ -724,7 +1163,7 @@ def _default_width_prior(g, prior_frac, prior_floor):
     (see ``_DEFAULT_PRIOR_FRAC``)."""
     frac = prior_frac if prior_frac is not None else _DEFAULT_PRIOR_FRAC
     sigma = abs(float(g)) * frac + prior_floor
-    return f", prior: {{normal: [{g}, {sigma:.7g}]}}"
+    return _prior_text(g, f"{sigma:.7g}")
 
 
 def _default_energy_prior_edit(energy_node, energy_str, sigma):
@@ -740,27 +1179,31 @@ def _default_energy_prior_edit(energy_node, energy_str, sigma):
     ``_default_width_prior``'s callers)."""
     if isinstance(energy_node, yaml.ScalarNode):
         return [(*_span(energy_node),
-                f"{{value: {energy_str}, prior: {{normal: "
-                f"[{energy_str}, {sigma:.7g}]}}}}")]
+                f"{{value: {energy_str}"
+                f"{_prior_text(energy_str, f'{sigma:.7g}')}}}")]
+    # the sole caller validated energy_node via _prior_nodes
     value_node = _child(energy_node, "value")
     insert_at = value_node.end_mark.index
     return [(*_span(value_node), energy_str),
            (insert_at, insert_at,
-            f", prior: {{normal: [{energy_str}, {sigma:.7g}]}}")]
+            _prior_text(energy_str, f"{sigma:.7g}"))]
 
 
-def _insert_widths_edit(text, lv, energy_node, az_channels, pair_names,
+def _insert_widths_edit(text, energy_node, az_channels, pair_to_r,
                         prior_frac, prior_floor):
     """Build the (start, start, block_text) insertion edit for a level
-    that has no ``widths:`` key yet, positionally matching ``az_channels``
-    to the YAML's declared pair order. Each new width gets a default
-    prior (see ``_default_width_prior``) so it is immediately fittable."""
+    that has no ``widths:`` key yet, matching each ``az_channels`` row to
+    the YAML's declared pairs via AZURE2's own pair index ``R`` and the
+    resolved ``pair_to_r`` mapping in effect (see
+    :func:`_pair_for_r_via_map`) rather than by position in this row
+    list. Each new width gets a default prior (see
+    ``_default_width_prior``) so it is immediately fittable."""
     indent = _indent_of(text, energy_node.start_mark.index)
     end = energy_node.end_mark.index
     insert_at = text.index("\n", end) + 1
     lines = [f"{indent}widths:"]
-    for i, (l, s, g) in enumerate(az_channels):
-        pair = pair_names[i] if i < len(pair_names) else f"pair{i + 1}"
+    for r, l, s, g in az_channels:
+        pair = _pair_for_r_via_map(r, pair_to_r)
         spart = f", s: {s:g}" if s else ""
         prior = _default_width_prior(g, prior_frac, prior_floor)
         lines.append(f"{indent}  - {{pair: {pair}, l: {l}{spart}, "
@@ -769,17 +1212,200 @@ def _insert_widths_edit(text, lv, energy_node, az_channels, pair_names,
     return insert_at, insert_at, block
 
 
-def _update_existing(config, az, tol, prior_frac, prior_floor,
-                     energy_prior_sigma=None):
-    with open(config) as f:
-        text = f.read()
-    root = yaml.compose(text)
+def _check_parametrization_is_brune(config, root):
+    model_node = _child(root, "model")
+    if model_node is None:
+        raise ValueError(
+            f"{config}: no 'model:' block -- cannot verify "
+            "model.parametrization before transcribing parameters.out's "
+            "g_int values, which are AZURE2's PHYSICAL (Brune) "
+            "reduced-width amplitudes")
+    param_node = _child(model_node, "parametrization")
+    mode = param_node.value if param_node is not None else "formal"
+    if mode != "brune":
+        raise ValueError(
+            f"{config}: model.parametrization is {mode!r}, but "
+            "parameters.out g_int values are AZURE2's PHYSICAL (Brune) "
+            "reduced-width amplitudes -- transcribing them into a "
+            f"{mode!r}-parametrization config silently reinterprets them "
+            f"as {mode!r} amplitudes, which is different physics with no "
+            "error or warning. Set 'parametrization: brune' in the config "
+            "(the primary remedy -- no conversion needed). If you must "
+            "keep this config in formal mode, MRMModel.to_formal can "
+            "convert the values first (its formal boundary constants are "
+            "taken at each J^pi group's lowest-energy level, or at the "
+            "level flagged boundary_level with M_boundary: ref-level), "
+            "but it may raise "
+            "(scipy.linalg.eigh: mass matrix not positive definite) for "
+            "level schemes where one level's reduced width is far larger "
+            "than the others' in the same J^pi group, or for near-"
+            "degenerate levels -- a large reduced width is not itself an "
+            "error (molecular resonances and background poles "
+            "legitimately carry large widths); the refusal is settled by "
+            "M's positive-definiteness (Brune Eq. 20), not an open "
+            "question -- b^T M b < 0 there would require imaginary "
+            "formal reduced widths.")
+
+
+def _check_energy_frame_is_excitation(config, root):
+    model_node = _child(root, "model")
+    if model_node is None:
+        raise ValueError(
+            f"{config}: no 'model:' block -- cannot verify "
+            "model.energy_frame before transcribing AZURE2/pyazr "
+            "level energies (excitation frame)")
+    ef_node = _child(model_node, "energy_frame")
+    frame = ef_node.value if ef_node is not None else "cm"
+    if frame != "excitation":
+        raise ValueError(
+            f"{config}: model.energy_frame is {frame!r} (default when "
+            "omitted is 'cm'), but AZURE2/pyazr MCMC chains store level "
+            "energies in the compound-nucleus 'excitation' frame (MeV) -- "
+            "transcribing them into a 'cm'-frame config would shift every "
+            "level energy by the entrance separation energy. Set "
+            "'energy_frame: excitation' in the config (matching "
+            "`mrmpy import-azure2`).")
+
+
+def _check_levels_interfere(config, root):
+    """Refuse a config whose levels are not all one-matrix-per-J^pi:
+    AZURE2 always makes same-J^pi levels interfere, so its parameters and
+    posteriors do not describe a model with non-interfering levels or
+    ``interference_group`` tags."""
+    def scalar(node, key):
+        n = _child(node, key)
+        return None if n is None or n.value in ("null", "~", "") \
+            else yaml.safe_load(n.value)
+
+    mnode = _child(root, "model")
+    default = True if mnode is None else scalar(mnode, "interference")
+    default = True if default is None else bool(default)
+    tags = {}
+    for lv in _child(root, "levels").value:
+        tag = scalar(lv, "interference_group")
+        if not level_interferes(scalar(lv, "interference"), tag, default,
+                                f"{config}: level {scalar(lv, 'jpi')}"):
+            break
+        tags.setdefault(parse_jpi(str(scalar(lv, "jpi"))), set()).add(tag)
+    else:
+        if all(len(t) < 2 for t in tags.values()):
+            return
+    raise ValueError(
+        f"{config}: the levels use non-interfering levels or "
+        "interference_group tags (a J^pi split over several level "
+        "matrices), but AZURE2 always makes same-J^pi levels interfere, so "
+        "AZURE2 parameters/posteriors cannot be transcribed into this "
+        "model; use a config in which every level interferes")
+
+
+def _resolve_pair_map(config, root, az, azr):
+    """``{pair_name: R}`` for the YAML's pairs: exact from the ``.azr`` when
+    given, otherwise positional (cross-checked against ``az``)."""
     levels_node = _child(root, "levels")
-    if levels_node is None:
-        raise ValueError(f"{config}: no 'levels:' block")
     pairs_node = _child(root, "pairs")
     pair_names = ([k.value for k, _ in pairs_node.value]
                   if pairs_node is not None else [])
+    if azr is not None:
+        # exact: resolve R from the .azr's own per-pair kinematics, no
+        # positional assumption at all
+        azr_pairs = parse_azr_pairs(azr)
+        return _pair_to_r_map_from_azr(azr_pairs, pairs_node,
+                                       pair_names, config, azr)
+    # positional (the only mrmpy-side assumption without a .azr):
+    # cross-check against parameters.out's own (l, s) per R vs. what
+    # the YAML's existing widths: already declare for that pair --
+    # raises on a detectable mismatch, warns when undetectable
+    pair_to_r = _pair_to_r_map(pair_names)
+    _check_positional_pair_mapping(pair_names, pair_to_r, az, config,
+                                   levels_node)
+    return pair_to_r
+
+
+def _update_level_energy(energy_node, a, e_cfg, tol, energy_prior_sigma):
+    """Edits giving a level's ``energy:`` the AZURE2 value ``a.energy_str``
+    (+ re-centring its prior, or giving it a narrow default one)."""
+    ev_node, ep_node, _ = _prior_nodes(energy_node, "normal")
+    delta = a.energy - e_cfg
+    if ep_node is not None:
+        return [(*_span(ev_node), a.energy_str),
+                (*_span(ep_node), a.energy_str)]
+    lo_node, hi_node = _prior_nodes(energy_node, "uniform")[1:]
+    if lo_node is not None:
+        new_lo = float(lo_node.value) + delta
+        new_hi = float(hi_node.value) + delta
+        return [(*_span(ev_node), a.energy_str),
+                (*_span(lo_node), f"{new_lo:.7g}"),
+                (*_span(hi_node), f"{new_hi:.7g}")]
+    sigma = energy_prior_sigma if energy_prior_sigma is not None else tol
+    return _default_energy_prior_edit(energy_node, a.energy_str, sigma)
+
+
+def _update_level_widths(text, lv, energy_node, a, pair_to_r, prior_frac,
+                         prior_floor):
+    """``(edits, n_channels)`` transcribing AZURE2 level ``a``'s channel
+    values into the YAML level ``lv``'s ``widths:`` (inserting the block
+    when it has none)."""
+    widths_node = _child(lv, "widths")
+    if widths_node is None:
+        return ([_insert_widths_edit(text, energy_node, a.channels,
+                                     pair_to_r, prior_frac, prior_floor)],
+                len(a.channels))
+    edits, n_ch = [], 0
+    wmeta, wnodes = [], []
+    for w in widths_node.value:
+        l_node = _child(w, "l")
+        s_node = _child(w, "s")
+        pair_node = _child(w, "pair")
+        wmeta.append((int(l_node.value),
+                      float(s_node.value) if s_node is not None else None,
+                      pair_node.value if pair_node is not None else None))
+        wnodes.append(w)
+    gmatch = _match_channels(wmeta, a.channels, pair_to_r)
+    for w, g in zip(wnodes, gmatch):
+        if g is None:
+            continue
+        wv, wp, wsig = _prior_nodes(w, "normal")
+        w_delta = float(g) - float(wv.value)
+        edits.append((*_span(wv), g))
+        if wp is not None:
+            edits.append((*_span(wp), g))
+            if wsig is not None and prior_frac is not None:
+                sigma = abs(float(g)) * prior_frac + prior_floor
+                edits.append((*_span(wsig), f"{sigma:.7g}"))
+        else:
+            lo_node, hi_node = _prior_nodes(w, "uniform")[1:]
+            if lo_node is not None:
+                if prior_frac is not None:
+                    hw = abs(float(g)) * prior_frac + prior_floor
+                    new_lo, new_hi = float(g) - hw, float(g) + hw
+                else:
+                    new_lo = float(lo_node.value) + w_delta
+                    new_hi = float(hi_node.value) + w_delta
+                edits.append((*_span(lo_node), f"{new_lo:.7g}"))
+                edits.append((*_span(hi_node), f"{new_hi:.7g}"))
+            else:
+                # no prior at all yet -- give it a default Gaussian
+                # (see _DEFAULT_PRIOR_FRAC) so it doesn't silently
+                # stay fixed/unfittable
+                insert_at = wv.end_mark.index
+                edits.append((insert_at, insert_at,
+                             _default_width_prior(g, prior_frac,
+                                                  prior_floor)))
+        n_ch += 1
+    return edits, n_ch
+
+
+def _update_existing(config, az, tol, prior_frac, prior_floor,
+                     energy_prior_sigma=None, azr=None):
+    with open(config) as f:
+        text = f.read()
+    root = yaml.compose(text)
+    _check_parametrization_is_brune(config, root)
+    levels_node = _child(root, "levels")
+    if levels_node is None:
+        raise ValueError(f"{config}: no 'levels:' block")
+    _check_levels_interfere(config, root)
+    pair_to_r = _resolve_pair_map(config, root, az, azr)
 
     az_used = [False] * len(az)
     edits = []                      # (start, end, replacement)
@@ -789,7 +1415,7 @@ def _update_existing(config, az, tol, prior_frac, prior_floor,
         jpi_node = _child(lv, "jpi")
         energy_node = _child(lv, "energy")
         jval, jpar = parse_jpi(jpi_node.value)
-        ev_node, ep_node, _ = _value_and_prior_nodes(energy_node)
+        ev_node = _prior_nodes(energy_node, "normal")[0]
         e_cfg = float(ev_node.value)
 
         # find the nearest unused AZURE2 level of the same J^pi
@@ -808,80 +1434,16 @@ def _update_existing(config, az, tol, prior_frac, prior_floor,
         a = az[best]
         az_used[best] = True
 
-        # energy (+ re-centre its prior, or give it a narrow default one)
-        n_ch = 0
-        delta = a.energy - e_cfg
-        if ep_node is not None:
-            edits.append((*_span(ev_node), a.energy_str))
-            edits.append((*_span(ep_node), a.energy_str))
-        else:
-            lo_node, hi_node = _prior_bounds_nodes(energy_node)[1:]
-            if lo_node is not None:
-                edits.append((*_span(ev_node), a.energy_str))
-                new_lo = float(lo_node.value) + delta
-                new_hi = float(hi_node.value) + delta
-                edits.append((*_span(lo_node), f"{new_lo:.7g}"))
-                edits.append((*_span(hi_node), f"{new_hi:.7g}"))
-            else:
-                sigma = (energy_prior_sigma if energy_prior_sigma is not None
-                        else tol)
-                edits.extend(_default_energy_prior_edit(
-                    energy_node, a.energy_str, sigma))
-
-        # widths
-        widths_node = _child(lv, "widths")
-        if widths_node is None:
-            edits.append(_insert_widths_edit(text, lv, energy_node,
-                                             a.channels, pair_names,
-                                             prior_frac, prior_floor))
-            n_ch = len(a.channels)
-            updated.append((f"{jpi_node.value} @ {a.energy_str}", n_ch))
-            continue
-
-        wmeta, wnodes = [], []
-        for w in widths_node.value:
-            l_node = _child(w, "l")
-            s_node = _child(w, "s")
-            wmeta.append((int(l_node.value),
-                          float(s_node.value) if s_node is not None else None))
-            wnodes.append(w)
-        gmatch = _match_channels(wmeta, a.channels)
-        for w, g in zip(wnodes, gmatch):
-            if g is None:
-                continue
-            wv, wp, wsig = _value_and_prior_nodes(w)
-            w_delta = float(g) - float(wv.value)
-            edits.append((*_span(wv), g))
-            if wp is not None:
-                edits.append((*_span(wp), g))
-                if wsig is not None and prior_frac is not None:
-                    sigma = abs(float(g)) * prior_frac + prior_floor
-                    edits.append((*_span(wsig), f"{sigma:.7g}"))
-            else:
-                lo_node, hi_node = _prior_bounds_nodes(w)[1:]
-                if lo_node is not None:
-                    if prior_frac is not None:
-                        hw = abs(float(g)) * prior_frac + prior_floor
-                        new_lo, new_hi = float(g) - hw, float(g) + hw
-                    else:
-                        new_lo = float(lo_node.value) + w_delta
-                        new_hi = float(hi_node.value) + w_delta
-                    edits.append((*_span(lo_node), f"{new_lo:.7g}"))
-                    edits.append((*_span(hi_node), f"{new_hi:.7g}"))
-                else:
-                    # no prior at all yet -- give it a default Gaussian
-                    # (see _DEFAULT_PRIOR_FRAC) so it doesn't silently
-                    # stay fixed/unfittable
-                    insert_at = wv.end_mark.index
-                    edits.append((insert_at, insert_at,
-                                 _default_width_prior(g, prior_frac,
-                                                      prior_floor)))
-            n_ch += 1
+        edits += _update_level_energy(energy_node, a, e_cfg, tol,
+                                      energy_prior_sigma)
+        w_edits, n_ch = _update_level_widths(text, lv, energy_node, a,
+                                             pair_to_r, prior_frac,
+                                             prior_floor)
+        edits += w_edits
         updated.append((f"{jpi_node.value} @ {a.energy_str}", n_ch))
 
     # apply edits right-to-left so earlier offsets stay valid
-    for start, end, repl in sorted(edits, key=lambda e: e[0], reverse=True):
-        text = text[:start] + repl + text[end:]
+    text = apply_edits(text, edits)
 
     unmatched_az = [f"{_jpi_label(a.J, a.parity)} @ {a.energy_str}"
                     for i, a in enumerate(az) if not az_used[i]]
@@ -916,7 +1478,7 @@ _LABEL_RE = re.compile(
     r"(?::c(?P<c>\d+))?$")
 
 
-def azure2_mcmc_labels(azr, parameters=None) -> list[str]:
+def azure2_mcmc_labels(azr) -> list[str]:
     """Reconstruct an AZURE2+emcee chain's column labels from a project
     file (``.azr``).
 
@@ -943,9 +1505,7 @@ def azure2_mcmc_labels(azr, parameters=None) -> list[str]:
     for a level's energy, ``W:{J^pi}@{energy}:c{c}`` for its c-th channel
     row (1-based) -- not AZURE2's native label strings (those have not
     been cross-checked against a real label file; see the module
-    docstring). ``parameters`` is accepted for API symmetry with the
-    other verbs but currently unused (``.azr`` alone gives everything
-    this scheme needs).
+    docstring).
     """
     az_levels = parse_azr_levels(azr)
     labels = []
@@ -962,29 +1522,41 @@ def azure2_mcmc_labels(azr, parameters=None) -> list[str]:
 
 
 def update_config_from_mcmc_chain(chain, config, *, out=None, azr=None,
-                                  parameters=None, labels=None,
-                                  discard=0, thin=1) -> dict:
-    """Copy an AZURE2+emcee posterior chain's marginal mean/std into a
-    case YAML's ``prior: {normal: [mean, std]}``.
+                                  labels=None,
+                                  discard=0, thin=1, tol=LEVEL_TOL) -> dict:
+    """Copy a ``pyazr`` RWA (``params_rwa``) emcee posterior chain's
+    marginal mean/std into a case YAML's ``prior: {normal: [mean, std]}``.
 
-    ``chain`` is an emcee ``HDFBackend`` ``.h5`` file. Exactly one of
+    .. warning::
+       This function transcribes chain columns **verbatim** into YAML
+       Brune level energies (MeV) and reduced-width amplitudes
+       (:math:`\\mathrm{MeV}^{1/2}`), with **no** unit or width-to-RWA
+       conversion. It expects ``pyazr`` RWA chains (``params_rwa`` in
+       MeV / :math:`\\mathrm{MeV}^{1/2}`), **NOT** BRICK or AZURE2
+       observed-width chains (which store observed partial widths
+       :math:`\\pm\\Gamma` in eV and ANCs :math:`\\pm C` in
+       :math:`\\mathrm{fm}^{-1/2}`, or formal reduced widths under
+       ``--no-transform``). A :class:`UserWarning` is always emitted as a
+       reminder to verify the chain's parametrization and units.
+
+    ``config`` must declare ``model.parametrization: brune`` and
+    ``model.energy_frame: excitation`` (refused with :class:`ValueError`
+    before any file is written otherwise).
+
+    ``chain`` is an emcee ``HDFBackend`` ``.h5`` file. One of
     ``labels`` (explicit column labels, see :func:`azure2_mcmc_labels` for
     the format) or ``azr`` (reconstruct via :func:`azure2_mcmc_labels`)
-    must be given; ``parameters`` is accepted for CLI symmetry but not
-    currently used by the reconstruction. Labels starting with
+    must be given (if both are, ``labels`` wins). Labels starting with
     ``n_``/``TT_`` (AZURE2 normalization/target-integration columns -- not
     applicable to mrmpy) are always skipped, counted and reported, never
     an error.
 
     For each remaining label: an ``E:...`` label targets the matching
-    level's (by ``J^pi`` + energy, tolerance 1e-3 MeV) ``energy:`` node; a
-    ``W:...:c{c}`` label targets its c-th declared ``widths:`` entry
-    (matched positionally -- the same fallback
+    closest not-yet-used level's (by ``J^pi`` + energy, tolerance ``tol``
+    MeV) ``energy:`` node; a ``W:...:c{c}`` label targets its c-th
+    declared ``widths:`` entry (matched positionally -- the same fallback
     :func:`update_config_from_azure2` uses when it cannot resolve
-    ``l``/``s`` unambiguously). No further distinction is made between
-    AZURE2's open-channel ``Gamma`` and bound-channel ANC-like ``C``
-    columns -- both are transcribed identically (confirmed: no unit
-    conversion between them for this purpose).
+    ``l``/``s`` unambiguously).
 
     Every matched parameter's ``value:`` is set to the column mean and
     its ``prior:`` to ``{normal: [mean, std]}`` (``std`` with ``ddof=1``),
@@ -994,13 +1566,10 @@ def update_config_from_mcmc_chain(chain, config, *, out=None, azr=None,
 
     Returns a summary dict and prints a human-readable report.
     """
-    import numpy as np
-
-    if (labels is None) == (azr is None):
-        if labels is None:
-            raise ValueError("give one of labels= or azr=")
+    if labels is None and azr is None:
+        raise ValueError("give one of labels= or azr=")
     if labels is None:
-        labels = azure2_mcmc_labels(azr, parameters=parameters)
+        labels = azure2_mcmc_labels(azr)
 
     import emcee
 
@@ -1015,12 +1584,25 @@ def update_config_from_mcmc_chain(chain, config, *, out=None, azr=None,
     with open(config) as f:
         text = f.read()
     root = yaml.compose(text)
+    _check_parametrization_is_brune(config, root)
+    _check_energy_frame_is_excitation(config, root)
     levels_node = _child(root, "levels")
     if levels_node is None:
         raise ValueError(f"{config}: no 'levels:' block")
+    _check_levels_interfere(config, root)
+
+    warnings.warn(
+        "update_config_from_mcmc_chain transcribes chain columns verbatim "
+        "into Brune reduced-width amplitudes (MeV^(1/2)) and excitation "
+        "energies (MeV). It expects pyazr RWA chains ('params_rwa' in MeV / "
+        "MeV^(1/2)), NOT BRICK or AZURE2 observed-width chains (+/-Gamma in "
+        "eV, ANCs +/-C in fm^(-1/2), or --no-transform formal widths). "
+        "Verify the chain's parametrization and units before fitting.",
+        UserWarning, stacklevel=2)
 
     edits = []
     matched, unmatched, n_skipped_norm = [], [], 0
+    used, level_of = set(), {}  # chain level (jpi, energy) -> (index, node)
 
     for col, label in enumerate(labels):
         if label.startswith("n_") or label.startswith("TT_"):
@@ -1032,25 +1614,24 @@ def update_config_from_mcmc_chain(chain, config, *, out=None, azr=None,
             continue
         kind, jpi_str, energy_str, c_str = (m.group(1), m.group("jpi"),
                                             m.group("energy"), m.group("c"))
-        target_lv = None
-        for lv in levels_node.value:
-            jpi_node = _child(lv, "jpi")
-            if jpi_node.value != jpi_str:
-                continue
-            e_node, _, _ = _value_and_prior_nodes(_child(lv, "energy"))
-            if abs(float(e_node.value) - float(energy_str)) <= 1e-3:
-                target_lv = lv
-                break
-        if target_lv is None:
+        key = (jpi_str, energy_str)
+        if key not in level_of:
+            hit = _closest_unused_level(
+                levels_node, jpi_str.__eq__, float(energy_str), tol, used)
+            if hit is not None:
+                used.add(hit[0])
+            level_of[key] = hit
+        if level_of[key] is None:
             unmatched.append(label)
             continue
+        target_lv = level_of[key][1]
 
         mean = float(np.mean(samples[:, col]))
         std = float(np.std(samples[:, col], ddof=1))
 
         if kind == "E":
             node = _child(target_lv, "energy")
-            edits += _set_value_and_normal_prior(text, node, mean, std)
+            edits += _set_value_and_normal_prior(node, mean, std)
             matched.append(label)
             continue
 
@@ -1061,15 +1642,13 @@ def update_config_from_mcmc_chain(chain, config, *, out=None, azr=None,
             unmatched.append(label)
             continue
         w = widths_node.value[c - 1]
-        edits += _set_value_and_normal_prior(text, w, mean, std)
+        edits += _set_value_and_normal_prior(w, mean, std)
         matched.append(label)
 
-    for start, end, repl in sorted(edits, key=lambda e: e[0], reverse=True):
-        text = text[:start] + repl + text[end:]
+    text = apply_edits(text, edits)
 
     out = out or config
-    with open(out, "w") as f:
-        f.write(text)
+    write_text_atomic(out, text)
     summary = dict(matched=matched, unmatched=unmatched,
                    n_skipped_norm=n_skipped_norm, n_labels=len(labels),
                    out=out)
@@ -1077,29 +1656,26 @@ def update_config_from_mcmc_chain(chain, config, *, out=None, azr=None,
     return summary
 
 
-def _set_value_and_normal_prior(text, node, mean, std):
+def _set_value_and_normal_prior(node, mean, std):
     """Edits to set a value/width node's ``value:`` to ``mean`` and its
     ``prior:`` to ``{normal: [mean, std]}``, inserting either if absent."""
     edits = []
     if isinstance(node, yaml.ScalarNode):
         # bare scalar -> rewrite as {value: mean, prior: {normal: [...]}}
         edits.append((*_span(node),
-                     f"{{value: {mean:.7g}, prior: {{normal: "
-                     f"[{mean:.7g}, {std:.7g}]}}}}"))
+                     f"{{value: {mean:.7g}"
+                     f"{_prior_text(f'{mean:.7g}', f'{std:.7g}')}}}"))
         return edits
-    value_node = _child(node, "value")
+    value_node, mnode, snode = _prior_nodes(node, "normal")
     edits.append((*_span(value_node), f"{mean:.7g}"))
-    prior = _child(node, "prior")
-    normal = _child(prior, "normal") if prior is not None else None
-    if isinstance(normal, yaml.SequenceNode) and len(normal.value) == 2:
-        mnode, snode = normal.value
+    if mnode is not None:
         edits.append((*_span(mnode), f"{mean:.7g}"))
         edits.append((*_span(snode), f"{std:.7g}"))
     else:
         # no prior node yet -- append one right after the value node
         insert_at = value_node.end_mark.index
         edits.append((insert_at, insert_at,
-                     f", prior: {{normal: [{mean:.7g}, {std:.7g}]}}"))
+                     _prior_text(f"{mean:.7g}", f"{std:.7g}")))
     return edits
 
 

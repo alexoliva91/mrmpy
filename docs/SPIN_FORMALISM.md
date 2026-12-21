@@ -1,234 +1,144 @@
-# Spin and channel-spin formalism for the modified-R-matrix THM cross section
+# Spin formalism
 
-This note fixes the spin conventions implemented by `MRMModel`
-(`_spin_weight`, channel-spin enumeration, coherence rules) and derives them
-from the underlying references. It complements
-[`ARCHITECTURE.md`](ARCHITECTURE.md), which covers the rest of the engine
-(level matrix, parameter vector, comparison with AZURE2) and treats channel
-spin `s` as an opaque label; this document is where that label's physics
-comes from.
+How channel spins, statistical factors and phases enter the cross sections of
+mrmpy, with the equations they come from:
 
-It is distilled from three references, all read in full:
+- [M2007] Mukhamedzhanov et al., J. Phys. G **35**, 014016 (2008).
+- [ApJ2010] ApJ **708**, 796 (2010).
+- [M2011] Mukhamedzhanov, Phys. Rev. C **84**, 044616 (2011).
+- [ApJ2013] ApJ **777**, 143 (2013).
+- [T2014] Tribble et al., Rep. Prog. Phys. **77**, 106901 (2014).
+- [MSB2017] Mukhamedzhanov, Shubhchintak & Bertulani, Phys. Rev. C **96**, 045804 (2017).
+- [T2021] Tumino et al., Annu. Rev. Nucl. Part. Sci. **71**, 345 (2021).
 
-- **[M2007]** Mukhamedzhanov, Blokhintsev, Irgaziev, Kadyrov, La Cognata,
-  Spitaleri, Tribble, *Trojan Horse as an indirect technique in nuclear
-  astrophysics*, J. Phys. G **35**, 014016 (2008)
-  ([arXiv:0708.0658](https://arxiv.org/abs/0708.0658)). The HOES cross
-  section, spinless (Eqs. 11–14).
-- **[M2011]** Mukhamedzhanov, *Theory of deuteron stripping: from surface
-  integrals to a generalized R-matrix approach*, Phys. Rev. C **84**,
-  044616 (2011). The **full spin/channel-spin** generalized-R-matrix
-  amplitude, Eqs. (100)–(118) + Appendix A.
-- **[LC2013]** La Cognata et al., *On the measurement of the 13C(α,n)16O
-  S-factor at negative energies and its influence on the s-process*,
-  ApJ **777**, 143 (2013). An application paper of the method — it states
-  the operative cross-section formula with spins (Eqs. 13–15) and the
-  angular-distribution treatment (Eq. 20), and is the authoritative source
-  for the convention mrmpy matches.
+A channel is `c = (pair, l, s)`. A group is the set of levels that share a
+level matrix: by default, all levels of one `J^pi`.
 
-Throughout, a **pair** is a two-body partition (e.g. `x+A`, `c+C`); a
-**channel** is `c = (pair, l, s)` with orbital angular momentum `l` and
-channel spin `s`; a **level** is an R-matrix level `ν` with spin/parity
-`J^pi`; a **group** is the set of levels sharing `J^pi` (and the same
-channel list) that interfere through the level matrix `D`.
+## 1. Channel spin
 
----
-
-## 1. How channel spin `s` enters the level matrix and the vertices
-
-From [M2011] Appendix A (Eqs. A1–A22, A39–A45) the internal R-matrix wave
-function is built in **LS coupling**: for total spin/parity `J^pi` and a
-pair with fragment spins `(I1, I2)`, the channel-spin–angular function
-couples
+The internal wave function is built in LS coupling, `I1 ⊗ I2 → s`,
+`s ⊗ l → J` ([M2011] Eqs. A5-A6, A14-A15), with one independent reduced width
+per `(pair, l, s)` (Eqs. A10, A19). A channel is allowed if
 
 ```
-   I1 (x) I2 -> s        (channel spin)
-   s  (x) l  -> J        (total)
+|I1 - I2| <= s <= I1 + I2,   |l - s| <= J <= l + s,   pi1 pi2 (-1)^l = pi(J)
 ```
 
-via the Clebsch–Gordan chain `<I1 M1 I2 M2 | s ms> <s ms l ml | J M>`
-([M2011] Eqs. A5–A6, A14–A15). The reduced-width amplitude carried by level
-`ν` in channel `c = (pair, l, s)` is `γ_{ν,(pair) s l J}` ([M2011]
-Eqs. A10, A19): **one independent reduced width per `(pair, l, s)`**.
-
-**Selection rules.** A `Channel` is physical for a group of spin/parity
-`J^pi` iff all three hold:
+and, for an identical spin-0 pair, `l` is even. In the level matrix
 
 ```
-   |I1 - I2| <= s <= I1 + I2            (channel-spin triangle)
-   |l - s|   <= J <= l + s              (total-J triangle)
-   pi1 * pi2 * (-1)^l = pi(J^pi)        (parity)
+(D^-1)_νμ = (E_ν - E) delta_νμ - sum_c γ_νc γ_μc [S_c(E) - B_c + i P_c(E)]
 ```
 
-**Level matrix.** The inverse level matrix is the standard Lane–Thomas form
-([M2011] level matrix `D`; [LC2013] Eq. 13 calls it `D`, "the same level
-matrix as in the conventional R-matrix method"):
+`S_c` and `P_c` depend on the pair and `l`, not on `s`.
+
+## 2. HOES cross section
+
+The triple-differential cross section is ([ApJ2013] Eq. 13)
 
 ```
-   (D^-1)_{νμ}(E) = (E_ν - E) delta_νμ - sum_c γ_νc γ_μc [ S_c(E) - B_c + i P_c(E) ]
+d^3σ / (dE_cC dΩ_cC dΩ_sF) = [μ_cC μ_sF μ_aA / (2π^5)] (k_cC k_sF / k_aA) 1/(Ĵ_a Ĵ_A)
+                              × | sum_{ν,τ} V_νcC [D^-1]_ντ M_τ |^2
 ```
 
-summed over **all** channels `c = (pair, l, s)` of the group. Channel spin
-`s` enters the level matrix **only as a label**: the radial quantities
-`S_c`, `P_c` depend on the pair kinematics and `l` alone, never on `s`. Two
-channels differing only in `s` are distinct (independent reduced widths)
-but share the same `S_l`, `P_l` radial table — this is exactly what
-`mrmpy.model` implements: shift/penetrability tables keyed by `(pair, l)`,
-with an independent reduced-width amplitude per `Channel`.
-
----
-
-## 2. The spin-statistical prefactor of the HOES cross section
-
-### A. The full triple-differential cross section ([LC2013] Eq. 13)
+with `Ĵ = 2J+1`, `2π|V_νcC|^2 = 2 P_l γ^2_νcC` (Eqs. 6-7) and `M_τ` the
+transfer amplitude, which contains no penetrability (Eq. 9). Integrating out
+the kinematic phase-space factor gives the HOES cross section (default
+`exit_momentum=False`):
 
 ```
-   d^3 sigma / (dE_cC dOmega_kcC dOmega_ksF)
-      = [ mu_cC mu_sF mu_aA / (2 pi^5) ] * ( k_cC k_sF / k_aA ) * 1/(J_a J_A)
-        * | sum_{ν,τ}  V_νcC(E_cC) [D^-1]_ντ M_τ(k_sF, k_aA) |^2
+σ_HOES(E) = sum_J (2J+1) sum_f 2 P_f(E) sum_{(l,s)} | sum_{λμ} γ_λf A_λμ(E) γ_μ,(l,s) M_l(E) |^2
 ```
 
-with `J_a`, `J_A` the total spins `2J+1` of the **Trojan-Horse projectile
-`a` and target `A`** (for `13C(6Li,n16O)d`: `a = 6Li`, `A = 13C`). Here
-`V_νcC` is the *exit*-channel decay form factor, with
-`Γ_νcC = 2π|V_νcC|^2 = 2 P_l(E_cC) γ^2_νcC` ([LC2013] Eqs. 6–7), so
-`|V_cC|^2 ~ P_cC`. `M_τ` is the transfer (THM) amplitude in the entrance
-channel, **carrying no penetrability** ([LC2013] Eq. 9 and surrounding
-text).
+Closed exit channels (`E_exit <= 0`) give `0`. Three conventions apply:
 
-**Statistical denominator.** `1/(J_a J_A)` averages over the spins of the
-*incident* Trojan-Horse particles, which are fixed for a given experiment —
-this denominator is reaction-constant, and mrmpy absorbs it into the
-overall THM normalization `norm` rather than computing it explicitly
-([LC2013] Sec. 6 notes the value assumed by the normalization "is not
-important, as the cross section is expressed in arbitrary units").
+- `exit_momentum=False` (default) drops both `k_f` and `1/μ_f`, as in
+  [ApJ2010] Eq. 6, [M2011] Eq. 115, [T2014] Eq. 2.79 and [MSB2017] Eq. 34.
+  `exit_momentum=True` multiplies by `k_f / μ_f` ([ApJ2013] Eq. 14; [T2021]
+  Eq. 50).
+- Each group has the weight `2J+1`.
+- `1/(Ĵ_a Ĵ_A)` is constant and is part of the dataset's `norm`.
 
-**Flux/energy factor.** Collecting the exit-channel energy dependence:
-prefactor `k_cC` (the exit wave number `k_f`, first power) times
-`|V_cC|^2 ~ P_cC` (first power) gives `k_f^1 * P_f^1` — exactly mrmpy's
-`(k_f/mu_f) * 2P_f` outside the modulus. (The typeset [LC2013] Eq. 14
-appears to enclose `k_f/mu_cC` inside the modulus, which would read as
-`k_f^2`; comparing against Eq. 13 and the reference notebook shows this is
-a typesetting artifact — both use `k_f^1 * P_f^1`, and mrmpy follows suit.)
+## 3. Coherence of the HOES cross section
 
-### B. The practical isolated-resonance form ([LC2013] Eq. 14)
+From [MSB2017] Eq. 34, for the angle-integrated cross section:
 
-For isolated, non-interfering resonances in the plane-wave framework:
+- coherent: levels of one group;
+- incoherent, each with weight `2J+1`: entrance `(l, s)`, exit `(l, s)`,
+  different `J^pi`, and the groups of a `J^pi` split by the interference
+  options.
+
+## 4. Transfer amplitude
+
+Level `ν` contributes `γ_νc M_l(E)` in the entrance channel `c = (l, s)`, with
+([ApJ2013] Eq. 15)
 
 ```
-   d^2 sigma / (dE_xA dOmega_s) = N_F sum_i (2J_i + 1)
-        | (k_f/mu_cC) sqrt(2 P_li(k_cC R_cC)) * M_i(p_xA R_xA) * gamma^i_cC * gamma^i_xA
-          / D_i(E_xA) |^2
+M_l = (B - 1) j_l(ρ) - ρ j_l'(ρ),   ρ = p R / ħ,   p = sqrt(2 μ_xA (E + B_xs))
 ```
 
-with `J_i` the resonance spin, the sum over `i` **incoherent** (one
-`|...|^2` per non-interfering resonance), `γ^i_cC` the *exit* reduced width
-(penetrability `sqrt(2P)` included), and `γ^i_xA` the *entrance* reduced
-width (no penetrability — multiplied instead by the transfer form factor
-`M_i`). For interfering levels of the same `J^pi`, this formula generalizes
-in the same way as standard R-matrix theory (Lane & Thomas 1958): they sum
-coherently through the level matrix `D`. This is, term for term, the
-cross section mrmpy computes.
+`M_l` depends on `l` but not on `s`. The choices of `B` are listed in
+[the physics](wiki/01-physics.md#the-transfer-amplitude).
 
-### C. The `(2J+1)` weight
+## 5. Sub-threshold levels
 
-```
-   spin_weight(group) = 2 * group.J + 1
-```
+Below threshold `P = 0` and `S` is the logarithmic derivative of the Whittaker
+function (Lane & Thomas, Rev. Mod. Phys., 1958, Eq. III.4.4; [ApJ2013] Sec. 3).
+The relation between the reduced width and the ANC is given in
+[the physics](wiki/01-physics.md#sub-threshold-levels-and-ancs).
 
-`(2J+1)` is the per-`J^pi`-group statistical weight in the incoherent sum
-([LC2013] Eq. 14); the reaction-constant `1/(J_a J_A)` denominator ([LC2013]
-Eq. 13) is folded into the reaction's `norm` rather than computed. For a
-single-entrance-channel-spin reaction (every case shipped with mrmpy today)
-this reduces exactly to the textbook `(2J+1)` weight with a single coherent
-entrance vertex, and no additional normalization rescaling is needed beyond
-the usual free-parameter `norm`.
-
-### D. Coherence rules for genuinely multichannel cases
-
-[LC2013]'s analysis has a single `(l, s)` per channel per resonance, so it
-does not exercise multi-`l`/multi-`s` summation; the governing reference
-for the general case is [M2011]. From the projection algebra of [M2011]
-Eq. (117) and Blatt–Biedenharn, for the angle-integrated total cross
-section:
-
-- **Coherent** (interfere, summed inside `|...|^2`): levels of a group
-  (through the level matrix `D`), and entrance partial waves `l` sharing
-  the same entrance channel spin `s` (each with its own transfer form
-  factor `M_l`).
-- **Incoherent** (separate `|...|^2` terms, added): distinct `J^pi` groups,
-  distinct entrance channel spins `s`, and every distinct exit channel
-  `(l, s)`.
-
-`MRMModel` implements this by summing all entrance channels into one
-coherent vertex *per entrance channel spin* (`|sum_l ...|^2` for each `s`),
-then adding distinct entrance channel spins and all exit channels
-incoherently. For a single entrance channel spin this collapses to one
-coherent vertex — the case exercised by the shipped, notebook-validated
-reaction.
-
----
-
-## 3. How the entrance transfer form factor couples to channel spin
-
-The THM transfer form factor is mrmpy's `_form_factor` ([LC2013] Eq. 15,
-citing [M2011]):
+## 6. On-shell cross section
 
 ```
-   M_l(E) = (B_xA - 1) j_l(rho) - rho dj_l(rho)/drho ,
-            rho = p_xA R_xA ,   p_xA = sqrt(2 mu_xA (E_xA + B_xs))
+σ(E) = (π/k_in^2) 1/((2I1+1)(2I2+1)) sum_J (2J+1) sum_{(l,s),(l',s')} |U_c'c|^2
+U_c'c = 2i sqrt(P_c' P_c) sum_{λμ} γ_λc' A_λμ γ_μc
 ```
 
-where `B_xs` is the binding energy of the Trojan-Horse nucleus
-`a = (x + s)` (mrmpy's `binding_energy`) and `B_xA` the boundary constant.
-It depends on the entrance orbital `l` only (through the spherical Bessel
-function `j_l`), not on channel spin `s`. The channel-spin coupling of the
-entrance vertex follows the same LS chain as any reduced-width vertex
-(Section 1); the form factor multiplies the bare reduced-width amplitude.
-Per entrance channel `c = (in, l, s)`, level `ν`'s contribution to channel
-spin `s` is `γ_νc * M_{l(c)}(E)`, summed coherently over `l` at fixed `s`
-(Section 2D), with `M_l` shared across every channel spin that has the same
-`l` — it is keyed by entrance `l` only.
+(Lane & Thomas, Rev. Mod. Phys. **30**, 257 (1958)). The spin factor is
+explicit here, because `norm` is meant to be close to 1 for direct data. For an
+identical spin-0 entrance pair `σ` and `S` are multiplied by 2 (Hagino &
+Takigawa, Prog. Theor. Phys. **128**, 1061 (2012), Eq. 2.17 & Appendix B after
+Eq. B.9).
 
-## 4. Sub-threshold resonances
+## 7. Differential cross section
 
-[LC2013] Sec. 3 / Eq. 16 describe mrmpy's sub-threshold handling:
-penetrability can be set to zero at negative channel energy
-(`closed_channel="zero"`), while the shift function below threshold is the
-logarithmic derivative of the Whittaker function; the boundary condition is
-chosen so the shift function vanishes at a chosen energy (the "natural
-boundary condition"), and the reduced width relates to the asymptotic
-normalization coefficient (ANC) via
-`γ^2 = (hbar^2 / 2 mu a) C^2 W(a)^2 / (1 - C^2 integral_a^infinity W^2 dr)`.
-This is what `MRMModel.anc2(...)` and the Brune/`vertex_boundary` machinery
-implement.
+```
+dσ/dΩ = (1 + δ_12) / ((2I1+1)(2I2+1)) 1/(4 k_in^2) sum_L P_L(cos θ) B_L
 
-## 5. Implementation summary
+B_L = sum_{1,2} (-1)^(s'-s) Z̄(l1 J1 l2 J2; s L) Z̄(l1' J1 l2' J2; s' L) Re[T_1 T_2*]
 
-The channel-spin layer that `MRMModel` implements on top of the spinless
-engine satisfies:
+Z̄ = sqrt((2l1+1)(2l2+1)(2J1+1)(2J2+1)) (l1 0 l2 0 | L 0) W(l1 J1 l2 J2; s L)
+```
 
-1. `spin_weight(group) = 2 * group.J + 1` (Section 2C); the reaction-constant
-   `1/(J_a J_A)` denominator is *not* computed — it lives in the reaction's
-   `norm`.
-2. **Reduces exactly to the spinless case** when a pair's fragment
-   spins/parities are left unset: a single implicit channel-spin label, the
-   textbook `(2J+1)` weight, and a single coherent entrance vertex.
-3. A **selection-rule validator** (active only when a pair carries fragment
-   spins/parities) rejects any channel or group violating the three
-   triangle/parity rules of Section 1, and can enumerate the allowed
-   `(l, s)` for a given `(pair, J)`.
-4. **Entrance coherence partitioned by channel spin** (Section 2D):
-   coherent over entrance `l` within a fixed entrance `s`; incoherent over
-   distinct entrance `s` and over all exit channels.
-5. **Entrance/exit asymmetry** ([LC2013] Eq. 14): the exit vertex uses
-   `sqrt(2P_c) γ_c`; the entrance vertex uses `γ_c * M_{l(c)}` with no
-   penetrability.
-6. **Flux factor `k_f^1 * P_f^1`** ([LC2013] Eq. 13), kept as
-   `(k_f/mu_f) * 2P_f` outside the modulus.
+(Blatt & Biedenharn, Rev. Mod. Phys. **24**, 258 (1952)). For non-elastic
+reactions with an identical spin-0 entrance pair (`ent != ex`), mrmpy adopts
+the AZURE2 reaction (event) convention (`1 + δ_12 = 2` when `ent.identical`
+is true, matching `∫_{4π} (dσ/dΩ) dΩ = σ` and AZURE2; Paneru et al., 2024/2025).
+For identical-exit reactions `dσ/dΩ` is per reaction event. The sum runs over
+pairs of pathways `(J^pi, l s, l' s')`, so different `J^pi` interfere. The
+integral over the angle gives `σ` of Section 6.
 
-**Out of scope:** full angular distributions. In [LC2013] the
-Blatt–Biedenharn angular distribution (Eq. 20) is used only to compute
-geometric detection-efficiency factors for angle integration — it is not
-part of the cross-section shape model, which is angle-integrated. mrmpy
-correctly omits it.
+## 8. Phases
+
+- Coulomb: `ω_l = sum_{j=1..l} atan(η/j)`. The common phase `σ_0` is omitted
+  everywhere, as in AZURE2; it cancels in all the observables.
+- Hard sphere: `φ_l = atan2(F_l, G_l)`.
+
+```
+reaction:          T = -e^{i(ω_c + ω_c')} e^{-i(φ_c + φ_c')} U_c'c
+elastic diagonal:  T = e^{2iω_l} - e^{i(ω_c + ω_c')} e^{-i(φ_c + φ_c')} (δ_cc' + U_cc')
+```
+
+## 9. Elastic scattering
+
+Following AZURE2, `dσ/dΩ` is the sum of the Coulomb term `|f_C|^2`, the nuclear
+term of Section 7 and their interference, with
+
+```
+f_C(θ) = (1/(2 sqrt(π))) (η / sin^2(θ/2)) exp(-2iη ln sin(θ/2))
+```
+
+For identical spin-0 particles the amplitude is symmetrized (Mott). The
+symmetrization is limited to spin 0, where only even `l` contribute, and a pair
+with spin declared `identical` is refused. Angle-integrated elastic scattering
+diverges and is not available.

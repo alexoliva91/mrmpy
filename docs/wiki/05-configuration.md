@@ -1,220 +1,166 @@
 # 5. The YAML configuration
 
-[← The model engine](04-model-engine.md) · [Wiki home](HOME.md) · [Next: Fitting & post-processing →](06-fitting-and-postprocessing.md)
+One file describes one analysis. The commented example is
+[`examples/cases/template.yaml`](../../examples/cases/template.yaml).
 
-A complete THM analysis is described by **one YAML file**. `mrmpy.config.load_config`
-turns it into a [`FitSpec`](06-fitting-and-postprocessing.md#the-fitspec) — the
-model, the data, and the priors — ready for the fit pipeline. This page
-documents the schema block by block. The commented, runnable skeleton is
-[`examples/cases/template.yaml`](../../examples/cases/template.yaml); copy it and
-edit the `>>> EDIT` blocks.
+A parameter with a `prior:` is sampled; a bare number, or a `value:` without a
+prior, is fixed. Priors are `{normal: [mean, sigma]}` or `{uniform: [lo, hi]}`.
 
-```python
-from mrmpy import load_config
-spec = load_config("my_reaction.yaml")   # -> FitSpec
-model = spec.model                        # the built MRMModel
-```
-
-**The one rule to remember:** a parameter with a `prior:` is **sampled**; a
-parameter without one is **held fixed** at its value. A bare number is fixed; a
-`{value: …, prior: …}` mapping is sampled.
-
-**Contents**
-
-- [Top-level structure](#top-level-structure)
 - [`pairs`](#pairs)
 - [`levels`](#levels)
-- [`reaction`](#reaction)
+- [`reactions`](#reactions)
+- [`datasets`](#datasets)
 - [`model`](#model)
-- [`data`](#data)
 - [`fit`](#fit)
 - [`normalization_anchor`](#normalization_anchor)
-- [Priors](#priors)
-
----
-
-## Top-level structure
-
-```yaml
-name: ...                    # display name, e.g. A(x,y)B
-pairs: {...}                 # the particle pairs
-levels: [...]                # the resonant levels (values + priors)
-reaction: {...}              # the measured reaction (or reactions:)
-model: {...}                 # grid, energy frame, parametrization
-data: {...}                  # experimental E, Y, DY
-fit: {...}                   # sampler settings (optional)
-normalization_anchor: {...}  # reference level(s) + window for `mrmpy normalize`
-```
+- [`predictions`](#predictions)
 
 ## `pairs`
 
-A named map of pairs. Each entry maps directly onto the [`Pair`](03-data-model.md#pair)
-fields.
-
 ```yaml
 pairs:
-  entrance: {mass1: 1.0, mass2: 12.0, z1: 1, z2: 6, radius: 4.278,
-             separation_energy: 1.5, closed_channel: zero, tex: p}
-  exit:     {mass1: 4.0, mass2: 9.0, z1: 2, z2: 4, radius: 5.0,
-             closed_channel: zero, tex: '\alpha'}
+  entrance: {mass1: 1.0, mass2: 12.0, z1: 1, z2: 6, radius: 4.278, separation_energy: 1.5, tex: p}
+  exit:     {mass1: 4.0, mass2: 9.0, z1: 2, z2: 4, radius: 5.0, tex: '\alpha'}
 ```
 
-The names (`entrance`, `exit` here) are referenced from `levels` and `reaction`.
-`separation_energy` sets the energy zero — only the difference between pairs
-matters (`entrance = Q`, `exit = 0` by convention). `closed_channel` is
-`"continue"` (default) or `"zero"`. Supplying `spin1/parity1/spin2/parity2` turns
-on `(l, s)` selection-rule validation. `tex:` is an optional LaTeX token for the
-particle symbol in [publication plot labels](06-fitting-and-postprocessing.md#publication-quality-labels).
+The names are free and are used by the other sections. The keys are the
+[`Pair` fields](03-data-model.md#pair), plus `tex`, the symbol for plot labels.
 
 ## `levels`
-
-A list of levels; each maps onto a [`Level`](03-data-model.md#level). This is
-where **values and priors live together**.
 
 ```yaml
 levels:
   - jpi: 1-
-    energy: {value: 0.10, prior: {normal: [0.10, 0.005]}}   # sampled
+    energy: {value: 0.10, prior: {normal: [0.10, 0.005]}}
     widths:
       - {pair: entrance, l: 1, value: 0.30, prior: {uniform: [0.0, 1.0]}}
       - {pair: exit,     l: 1, value: 0.20, prior: {uniform: [0.0, 1.0]}}
-  - jpi: 1-            # same group + same J^pi -> the two levels interfere
-    group: g1
-    energy: -0.05      # a bare number = FIXED
+  - jpi: 1-
+    energy: -0.05
     widths: [...]
 ```
 
 | key | meaning |
 |-----|---------|
-| `jpi` | `"J^pi"`, e.g. `3/2+`, `1-`, `2+` |
-| `energy` | level energy in the model's `energy_frame`; a bare number is fixed, a `{value, prior}` mapping is sampled; negative = sub-threshold |
-| `widths` | one entry per partial channel: `{pair: <name>, l: <int>, value: <gamma>, prior: {...}}`; the sign of `value` carries the interference phase. An optional `s:` sets the channel spin. |
-| `group` | interference tag — levels interfere only if they share both `group` and `jpi`; omit for independent levels |
-| `scale` | optional fixed multiplicative factor |
-| `tex` | optional LaTeX token for this level in plot labels (e.g. `'2^+_1'`) |
+| `jpi`, `energy` | spin-parity and energy, in the model's `energy_frame` |
+| `widths` | one entry per channel: `pair`, `l`, optional `s`, `value` |
+| `label`, `tex` | name and plot symbol |
+| `boundary_level` | `true` on the reference level, only with `M_boundary: ref-level` |
+| `interference`, `interference_group` | [interference groups](03-data-model.md#interference-groups) |
 
-Each width entry can carry its own `prior:` and an optional `scatter:` (the
-per-parameter walker-ball 1σ; defaults are `0.001` for energies, `0.01`
-otherwise).
+A sampled parameter may also have `scatter:`, the spread of the initial walkers
+(default 0.001 for energies, 0.01 otherwise).
 
-## `reaction`
-
-The measured reaction; maps onto a [`Reaction`](03-data-model.md#reaction). Use
-`reaction:` for one, or `reactions:` (a list) for several sharing the level list.
+## `reactions`
 
 ```yaml
-reaction:
-  entrance: entrance          # a pair name from `pairs`
-  exit: exit
-  binding_energy: 2.225       # of the Trojan-Horse nucleus (deuteron here)
-  sigma_res: 0.020            # Gaussian energy resolution (1 sigma, MeV)
-  norm: {value: 1.0e4, prior: {normal: [1.0e4, 200.0]}}
-  # smear_windows: [[lo, hi], ...]   # optional, summed
-  # extrapolate: true                # extend the model linearly outside the grid
-  # tex: ...                         # LaTeX token for the norm label N_<tex>
+reactions:
+  - {label: thm, entrance: entrance, exit: exit, binding_energy: 2.225}
+  - {label: direct, entrance: entrance, exit: exit, observable: sfactor}
 ```
 
-`binding_energy` enters the half-off-shell entrance momentum. `norm` is normally
-a sampled parameter, anchored first with
-[`mrmpy normalize`](06-fitting-and-postprocessing.md#normalization-anchoring).
-`smear_windows` (declarative `smear_limits`) takes several integration windows,
-summed; `extrapolate: true` sets `smear_extrapolate`.
+See the [`Reaction` fields](03-data-model.md#reaction).
+
+## `datasets`
+
+```yaml
+datasets:
+  - label: run1
+    reaction: thm
+    sigma_res: 0.020
+    norm: {value: 1.2e4, prior: {normal: [1.2e4, 6.0e2]}}
+    data: {file: data/thm.csv}          # columns E, Y, DY
+  - label: direct1
+    reaction: direct
+    norm: {value: 1.0, prior: {normal: [1.0, 0.08]}}
+    data: {file: data/direct.csv}
+```
+
+| key | meaning |
+|-----|---------|
+| `label`, `reaction` | unique name; label of the reaction measured |
+| `data` | `{file: ...}`, relative to this file, with columns E, Y, DY and any header line starting with `#`; or inline `E:`, `Y:`, `DY:`; optional `yield_scale:`. Without `data` the curve is only plotted, and `norm` and `de` must be fixed |
+| `norm` | scale of the model |
+| `sigma_res` | resolution, 1σ in MeV, or a list of `{window: [lo, hi], sigma: s}` |
+| `de` | energy offset, fixed (default 0) or with a prior |
+| `angle` | c.m. angle in degrees, for `dsigma` |
+| `exit_momentum` | `false` (default; $k_f^0, \mu_f^0$) or `true` (opt-in convention multiplying by $k_f / \mu_f$; `hoes` only) |
+| `likelihood`, `poisson_gate` | `gaussian` (default) or `poisson` |
+| `smear_windows`, `extrapolate` | convolution windows `[[lo, hi], ...]`; linear extension beyond the grid |
+| `e_plot`, `tex` | plot energies `{start, stop, n}`; symbol for the normalization |
 
 ## `model`
 
-The grid and parametrization; maps onto the `MRMModel` constructor keywords.
-
 ```yaml
 model:
-  e_grid: [{start: -0.3, stop: 0.8, step: 1.0e-3}]   # segments are merged
+  e_grid:
+    - {start: -0.3, stop: 0.8, step: 1.0e-3}
+    - {start: 0.24, stop: 0.26, step: 1.0e-4}    # finer, across a narrow level
   er_bounds: [-0.3, 0.8]
-  energy_frame: cm            # cm | excitation
-  parametrization: brune      # brune (recommended for MCMC) | formal
+  parametrization: brune
 ```
 
-- `e_grid`: a list of `{start, stop, step}` (or `{start, n, step}`) segments.
-  They are each expanded as `start + step·arange(n)`, concatenated, **rounded to
-  `e_grid_decimals` (default 7) and deduplicated**. The rounding makes a
-  YAML-declared grid reproducible across platforms — and it is part of the
-  [cache-key story](08-numerical-internals.md#the-on-disk-cache), so two grids
-  differing only in the last floating-point digit share a cache. The grid must
-  cover the data padded by several `sigma_res`; add a second, finer segment
-  across any resonance narrower than the spacing.
-- `er_bounds`: `(lo, hi)` in `energy_frame`; must contain every sampled
-  resonance energy.
-- `energy_frame`, `parametrization`, and (optionally) `vertex_boundary`,
-  `b_step` map straight onto the constructor.
+| key | meaning |
+|-----|---------|
+| `e_grid` | segments, merged. One grid for all datasets: cover their range plus several `sigma_res`, with steps smaller than the narrowest level |
+| `er_bounds` | range that contains every sampled level energy |
+| `energy_frame` | `cm` (default) or `excitation` |
+| `parametrization` | `formal` (default) or `brune` (recommended) |
+| `interference` | `true` (default) or `false` |
+| `M_boundary`, `M_penetrability`, `M_coulomb` | [transfer amplitude](01-physics.md#the-transfer-amplitude) |
+| `e_grid_decimals` | rounding of the grid energies (7) |
+| `b_step`, `cache`, `level_matrix`, `form_factor`, `form_factor_e_ref` | [engine options](04-model-engine.md#options), rarely needed |
 
-## `data`
-
-Either a CSV path (relative to the config file) with three columns `E, Y, DY`,
-or inline lists.
-
-```yaml
-data:
-  file: my_reaction.csv        # columns E, Y, DY
-# --- or ---
-data:
-  E:  [0.02, 0.06, 0.10, ...]
-  Y:  [1200, 3500, 8200, ...]
-  DY: [ 300,  500,  900, ...]
-# yield_scale: 1.0             # optional multiplier applied to Y and DY on load
-```
+Data outside the grid are an error. Too little padding for the resolution gives
+a warning when it would change the fit.
 
 ## `fit`
 
-Sampler and pipeline settings — all optional, all overridable by CLI flags. The
-defaults are the single source of truth in `spec.FIT_DEFAULTS`.
+All optional; command-line flags take precedence.
 
-```yaml
-fit:
-  e_plot: {start: -0.05, stop: 0.35, n: 400}   # grid for the posterior band
-  walkers: 0            # 0 -> 4 * (number of sampled parameters)
-  max_steps: 5000       # cap on stored steps per walker
-  thin_by: 10           # store every thin_by-th proposal
-  moves: stretch        # stretch | de | mix
-  init: initial         # initial | trf | de   (starting point / global search)
-  seed: 42
-  central: median       # median | mode  (central estimate reported)
-  widths: false         # also derive partial-width posteriors
-  labels: plain         # plain (parameter names) | tex (publication LaTeX)
-```
-
-The choice sets are `MOVE_NAMES = (stretch, de, mix)`,
-`INIT_NAMES = (initial, trf, de)`, `CENTRAL_NAMES = (median, mode)`,
-`LABEL_NAMES = (plain, tex)`. See
-[Fitting & post-processing](06-fitting-and-postprocessing.md) for what each does.
+| key | default | meaning |
+|-----|---------|---------|
+| `e_plot` | | plot energies `{start, stop, n}` |
+| `walkers` | 0 | 0 means 4 × number of parameters |
+| `max_steps` | 5000 | maximum stored steps |
+| `thin_by` | 10 | store every n-th step |
+| `tau_factor` | 10 | converged when the stored steps exceed this many autocorrelation times |
+| `burn_tau`, `thin_tau` | 3.0, 0.5 | burn-in and thinning, in autocorrelation times |
+| `moves` | `stretch` | `stretch`, `de`, `mix` |
+| `init` | `initial` | start from the declared values (`initial`), a least-squares fit (`trf`) or a global search (`de`) |
+| `seed` | 42 | |
+| `central` | `median` | `median` or `mode` |
+| `widths` | `false` | also derive widths and ANCs |
+| `anc` | `tilde` | `tilde` or `plain`, see [ANCs](01-physics.md#sub-threshold-levels-and-ancs) |
+| `labels` | `plain` | `plain` or `tex` |
+| `yscale` | `linear` | `linear` or `log`, for the band plot |
+| `plot_frame` | `cm` | `cm` or `excitation`, energy axis of the band plot |
+| `plot_levels` | `false` | show the level energies on the band plot |
+| `skip_trf` | `false` | skip the initial least-squares fit |
+| `M_coulomb_check`, `M_coulomb_warn` | `true`, 0.30 | report the ratio of `C_l` to `M_l`; warning threshold |
 
 ## `normalization_anchor`
 
-Consumed by `mrmpy normalize`: the reference level(s) whose literature parameters
-are trusted, and the energy window they dominate.
-
 ```yaml
 normalization_anchor:
-  ref_levels: [1]         # indices into the levels list (0-based)
+  ref_levels: [1]         # positions in the levels list, from 0; or "all"
   window: [0.20, 0.30]    # MeV
 ```
 
-`ref_levels` also accepts the literal `all` — treat every declared level as a
-reference (e.g. when every resonance is a trusted literature value and only the
-overall scale `N` is being fit).
+Used by [`mrmpy normalize`](06-fitting-and-postprocessing.md#normalization).
 
-## Priors
-
-A prior is one of two forms:
+## `predictions`
 
 ```yaml
-prior: {normal: [mu, sigma]}    # informative: literature values, anchored norms
-prior: {uniform: [lo, hi]}      # let the data decide
+predictions:
+  - label: extrapolation
+    entrance: entrance
+    exit: exit
+    observable: angle_integrated      # cross section and S-factor; or hoes, with binding_energy
+    energy: {low: 0.0, high: 1.5, step: 0.005}
+    sigma_res: 0.01                   # optional; also smear_windows, extrapolate
+    frame: cm                         # or excitation
 ```
 
-`normal` is a Gaussian; `uniform` is flat on `(lo, hi)`. A parameter **with** a
-prior is sampled and contributes to the log-probability; a parameter **without**
-one is held fixed. Under the hood, `uniform` priors are handled entirely by the
-`(lo, hi)` support check (they add no shape to the likelihood), while `normal`
-priors add a `logpdf` term — see [`FitSpec.log_prob`](06-fitting-and-postprocessing.md#the-fitspec).
-
----
-
-[← The model engine](04-model-engine.md) · [Wiki home](HOME.md) · [Next: Fitting & post-processing →](06-fitting-and-postprocessing.md)
+Curves without data, evaluated over the posterior by
+[`mrmpy calculate`](06-fitting-and-postprocessing.md#predictions).

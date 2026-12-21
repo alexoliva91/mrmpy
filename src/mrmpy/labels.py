@@ -1,7 +1,7 @@
 r"""Publication-quality (LaTeX) axis labels for the corner plots.
 
 The analysis-facing parameter names (``"2+@0.25.E"``,
-``"2+@0.25.a14C_l5"``, ...) are unambiguous and greppable, but not what
+``"2+@0.25.alpha_l5"``, ...) are unambiguous and greppable, but not what
 belongs on a figure in a paper.  :func:`tex_labels` builds
 matplotlib-mathtext labels for every parameter instead, following the
 standard R-matrix notation:
@@ -10,17 +10,17 @@ standard R-matrix notation:
 * reduced-width amplitudes   ``$\gamma_{\alpha,2^+_1}$``
 * observed partial widths    ``$\Gamma_{\alpha,2^+_1}$``
 * squared ANCs               ``$C^2_{\alpha,2^+_1}$``
-* normalizations             ``$N_{\mathrm{17Ona}}$``
+* normalizations             ``$N_{\mathrm{exp1}}$``
 
 The width subscripts run *channel first, then level*: the emitting
 channel (particle symbol, with the orbital ``l`` appended only when a
 level couples to that pair through more than one partial wave), then
 the level as ``J^pi`` with a 1-based per-``J^pi`` index (the i-th level
 of that ``J^pi``), so several same-``J^pi`` levels stay distinct.  The
-tokens compose: overriding a pair's token (e.g. ``a14C`` -> ``\alpha``)
+tokens compose: overriding a pair's token (e.g. ``alpha`` -> ``\alpha``)
 or a level's token (``2^+_2``) propagates consistently into every
 gamma/Gamma/ANC/energy label built from it.  Overrides come from the
-YAML config's ``tex:`` keys on pairs, levels and reactions (see
+YAML config's ``tex:`` keys on pairs, levels and datasets (see
 ``examples/cases/template.yaml``), or directly through this function's
 arguments.
 
@@ -61,14 +61,19 @@ def _channel_token(g, ch, pair_tex):
     return rf"{pt}_{{{ch.l}}}"
 
 
-def tex_labels(model, pair_tex=None, level_tex=None, reaction_tex=None):
-    r"""Mathtext labels for every parameter of ``model``.
+def tex_labels(model, datasets=None, pair_tex=None, level_tex=None,
+              dataset_tex=None):
+    r"""Mathtext labels for every parameter of ``model`` (physics) and,
+    if given, ``datasets`` (the per-dataset normalisation nuisances --
+    normalisation lives on ``mrmpy.spec.DataSet``, not on ``Reaction``).
 
-    Returns ``{"sampled": {...}, "width": {...}, "anc2": {...}}``, each
-    mapping every entry of ``model.param_names`` to a label:
+    Returns ``{"sampled": {...}, "width": {...}, "anc2": {...}, "anc2t":
+    {...}}``, each
+    mapping every physics entry of ``model.param_names`` (plus, if
+    ``datasets`` is given, each dataset's ``f"{label}.norm"``) to a label:
     ``sampled`` for the posterior corner (``E``/``gamma``/``N``),
-    ``width``/``anc2`` for the derived-width corner (same energies,
-    ``Gamma`` or ``C^2`` for the channels).
+    ``width``/``anc2``/``anc2t`` for the derived-width corner (same
+    energies, ``Gamma``, ``C^2`` or ``\tilde{C}^2`` for the channels).
 
     Reduced/observed widths read ``\gamma_{channel, level}`` /
     ``\Gamma_{channel, level}`` -- emitting channel first, then the
@@ -76,15 +81,15 @@ def tex_labels(model, pair_tex=None, level_tex=None, reaction_tex=None):
     that ``J^pi``, so several same-``J^pi`` levels stay distinct).
 
     ``pair_tex`` maps a pair name to its particle token (e.g.
-    ``{"a14C": r"\alpha"}``); ``level_tex`` maps a flattened level
+    ``{"alpha": r"\alpha"}``); ``level_tex`` maps a flattened level
     position ``(group_index, level_index)`` to its level token (e.g.
-    ``"2^+_2"``, replacing the auto ``J^pi``-with-index); ``reaction_tex``
-    maps a reaction label to its normalization token.  Anything not
+    ``"2^+_2"``, replacing the auto ``J^pi``-with-index); ``dataset_tex``
+    maps a dataset's label to its normalization token.  Anything not
     overridden is auto-generated.
     """
     pair_tex = dict(pair_tex or {})
     level_tex = dict(level_tex or {})
-    reaction_tex = dict(reaction_tex or {})
+    dataset_tex = dict(dataset_tex or {})
     names = model.param_names
 
     # level tokens: J^pi with a 1-based per-J^pi index, so several levels
@@ -98,7 +103,7 @@ def tex_labels(model, pair_tex=None, level_tex=None, reaction_tex=None):
         tok = _tex_j(jp[0]) + _PARITY[jp[1]] + f"_{{{seen[jp]}}}"
         ltok[(gi, li)] = level_tex.get((gi, li), tok)
 
-    out = {"sampled": {}, "width": {}, "anc2": {}}
+    out = {"sampled": {}, "width": {}, "anc2": {}, "anc2t": {}}
     for gi, li in flat_levels:
         g = model.groups[gi]
         lt = ltok[(gi, li)]
@@ -111,10 +116,11 @@ def tex_labels(model, pair_tex=None, level_tex=None, reaction_tex=None):
             out["sampled"][nm] = rf"$\gamma_{{{ct},{lt}}}$"
             out["width"][nm] = rf"$\Gamma_{{{ct},{lt}}}$"
             out["anc2"][nm] = rf"$C^2_{{{ct},{lt}}}$"
-    for ri, r in enumerate(model.reactions):
-        nm = names[model.norm_index(ri)]
-        base = r.label if r.label is not None else f"rxn{ri}"
-        rt = reaction_tex.get(base, rf"\mathrm{{{base}}}")
+            out["anc2t"][nm] = rf"$\tilde{{C}}^2_{{{ct},{lt}}}$"
+    for ds in datasets or []:
+        base = ds.name
+        nm = f"{base}.norm"
+        rt = dataset_tex.get(base, rf"\mathrm{{{base}}}")
         for d in out.values():
             d[nm] = rf"$N_{{{rt}}}$"
     return out

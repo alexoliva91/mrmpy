@@ -1,10 +1,11 @@
-"""Synthetic multichannel demo: capabilities the notebook cases lack.
+"""Synthetic multichannel demo: capabilities a two-channel case lacks.
 
-Exercises ``MRMModel`` on a configuration the two-channel notebooks could
+Exercises ``MRMModel`` on a configuration a two-channel case could
 not express:
 
 * **one J^pi level fed by two entrance partial waves** (l = 1 and l = 3,
-  same channel spin -> coherent, each with its own transfer form factor),
+  same channel spin -> incoherent (l, s) terms, each with its own
+  transfer amplitude M_l),
   and
 * **two open exit pairs** (``EXIT_A``, ``EXIT_B``) that both enter the
   level matrix (width competition); the measured reaction is ``in -> a``
@@ -51,7 +52,7 @@ LEVEL = Level("2-", 6.2, {(IN, 1): 0.5, (IN, 3): 0.3,
 
 #: measured reaction: in -> a (EXIT_B is an open competitor only)
 REACTION = Reaction(entrance=IN, exit=EXIT_A,
-                    binding_energy=BINDING_ENERGY, norm=1.0, label="in->a")
+                    binding_energy=BINDING_ENERGY, label="in->a")
 
 #: entrance-c.m. grid (= excitation - S_in in [0.3, 2.2])
 E_GRID = np.linspace(0.3, 2.2, 220)

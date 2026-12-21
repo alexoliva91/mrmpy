@@ -1,7 +1,4 @@
-*.nb
-*.pdf
-ref/
-.venv/
+.venv*/
 __pycache__/
 *.egg-info/
 .pytest_cache/
@@ -14,4 +11,10 @@ cache_build_times.json
 *.png
 benchmark_results.json
 examples/figures/
+texput.log
+*.aux
+*.synctex.gz
+*.migrated.yaml
+*_predictions.h5
 REPORT.md
+*_[0-9]*/results.json

@@ -4,17 +4,15 @@ Reads ``examples/cache_build_times.json`` (written by
 ``build_cache.py``), ``examples/benchmark_results.json`` (written by
 ``benchmark_mrmpy.py`` -- the synthetic, single-process component
 benchmark: forward-model cost, optimizer comparison, a short emcee
-throughput probe) and every ``examples/production_*.json`` (written by
-``run_example.py`` -- the real, run-to-convergence result, one file per
-case or one merged file), and writes a self-contained markdown report to
-``REPORT.md`` at the repo root: per-stage timings, convergence
+throughput probe) and the ``results.json`` of every ``mrmpy fit`` run
+directory passed on the command line (the real, run-to-convergence
+result, one per case), and writes a self-contained markdown report to
+``REPORT.md`` in the current directory: per-stage timings, convergence
 diagnostics, the grand total including the one-off cache build, and the
 corner/posterior-band figures. Each case section shows the synthetic
 throughput probe (if benchmarked) directly above the real converged run
-(if one was made) for the same case, rather than trying to extrapolate
-one from the other -- production runs don't even record ``--procs``, so
-that extrapolation can't be done reliably; showing both real
-measurements side by side is the honest alternative.
+(if one was made) for the same case; production runs do not record
+``--procs``, so one cannot be extrapolated from the other.
 
     python examples/make_report.py
 """
@@ -22,7 +20,6 @@ measurements side by side is the honest alternative.
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import multiprocessing
 import os
@@ -89,12 +86,10 @@ def _bench_lines(tag, b):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=os.path.join(HERE, "..", "REPORT.md"))
+    ap.add_argument("--out", default="REPORT.md")
     ap.add_argument("runs", nargs="*", metavar="RUN",
                     help="`mrmpy fit` output directories (or their "
-                         "results.json files) to include; legacy "
-                         "examples/production_*.json files are picked up "
-                         "automatically")
+                         "results.json files) to include")
     args = ap.parse_args()
 
     cache = {}
@@ -104,17 +99,16 @@ def main():
             cache = json.load(f)
 
     prod = {}
-    # legacy multi-case files written by the old run_example.py
-    for path in sorted(glob.glob(os.path.join(HERE, "production_*.json"))):
-        with open(path) as f:
-            prod.update(json.load(f))
+    run_dirs = {}
     # per-run results.json files written by `mrmpy fit` (one case each)
     for run in args.runs:
         path = run if run.endswith(".json") else os.path.join(
             run, "results.json")
         with open(path) as f:
             r = json.load(f)
-        prod[r.get("tag", os.path.basename(os.path.dirname(path)))] = r
+        tag = r.get("tag", os.path.basename(os.path.dirname(path)))
+        prod[tag] = r
+        run_dirs[tag] = os.path.dirname(os.path.abspath(path))
 
     bench = {}
     bench_file = os.path.join(HERE, "benchmark_results.json")
@@ -209,9 +203,10 @@ def main():
             lines.append(f"| **total incl. its cache build** | "
                          f"**{fmt_s(r['t_total_s'] + cache_t)}** |")
         lines.append("")
-        lines.append(f"![{tag} corner](examples/figures/{tag}_corner.png)")
-        lines.append(f"![{tag} posterior band]"
-                     f"(examples/figures/{tag}_ensemble.png)")
+        figs = os.path.relpath(os.path.join(run_dirs[tag], "figures"),
+                               os.path.dirname(os.path.abspath(args.out)))
+        lines.append(f"![{tag} corner]({figs}/{tag}_corner.png)")
+        lines.append(f"![{tag} posterior band]({figs}/{tag}_ensemble.png)")
         lines.append("")
         grand += r["t_total_s"]
 
