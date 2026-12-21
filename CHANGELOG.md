@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 (2026-12)
+## 0.8.1 (2026-12)
 
 - Modified R-matrix model of THM half-off-shell cross sections, with any
   number of levels and channels per `J^pi`.

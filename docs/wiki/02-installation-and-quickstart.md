@@ -3,12 +3,20 @@
 ## Installation
 
 ```bash
+pipx install mrmpy        # the mrmpy command, in its own environment
+pip install mrmpy         # or into the current environment, to import mrmpy
+```
+
+From source, with the example template:
+
+```bash
 git clone https://github.com/alexoliva91/mrmpy.git && cd mrmpy
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
-Python 3.9 or later. This also installs the `mrmpy` command.
+Python 3.9 or later. Every option installs the `mrmpy` command. The
+template used below comes with the source.
 
 ## Try the template
 

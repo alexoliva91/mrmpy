@@ -14,7 +14,7 @@ __all__ = ["Pair", "Channel", "Level", "Reaction", "MRMModel",
            "anchor_normalization", "replot", "compute_widths",
            "import_azure2_project", "update_config_from_azure2",
            "update_config_from_mcmc_chain", "run_calculate"]
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 #: Public functions served lazily (name -> implementing submodule), so that
 #: ``import mrmpy`` stays fast (emcee, corner and matplotlib load on first
