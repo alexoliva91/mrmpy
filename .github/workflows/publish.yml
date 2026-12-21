@@ -1,0 +1,96 @@
+# Build mrmpy and publish it to PyPI.
+#
+# - Pushing a tag vX.Y.Z publishes that version to PyPI.
+# - Running the workflow by hand (Actions > publish > Run workflow) builds
+#   the chosen tag and publishes it to the chosen index: TestPyPI (default)
+#   for a trial install, or PyPI for a tag pushed before this workflow
+#   existed.  Trial install from TestPyPI:
+#     pipx install --index-url https://test.pypi.org/simple/ \
+#                  --pip-args="--extra-index-url https://pypi.org/simple/" mrmpy
+#
+# Uploads use PyPI trusted publishing: no token is stored in the repository.
+# The PyPI and TestPyPI projects must list this repository, this workflow
+# file and the matching environment (pypi or testpypi) as a trusted
+# publisher.
+name: publish
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.8.0)"
+        required: true
+      target:
+        description: "Index to publish to"
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+jobs:
+  build:
+    # the private development repository carries the same tags
+    if: github.repository == 'alexoliva91/mrmpy'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+          twine check dist/*
+      - name: Tag matches the package version
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/mrmpy/__init__.py)
+          test "$tag" = "v$version" || { echo "tag $tag != version $version"; exit 1; }
+      - name: Install the wheel in a clean environment
+        run: |
+          python -m venv /tmp/check
+          /tmp/check/bin/pip install dist/*.whl
+          /tmp/check/bin/mrmpy --help
+          /tmp/check/bin/python -c "import mrmpy; print(mrmpy.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  testpypi:
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/mrmpy/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  pypi:
+    if: github.event_name == 'push' || inputs.target == 'pypi'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mrmpy/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
