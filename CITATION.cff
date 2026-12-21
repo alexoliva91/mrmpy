@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use mrmpy in your research, please cite it as below."
+title: "mrmpy: modified R-matrix cross sections for Trojan Horse Method analyses"
+abstract: >-
+  Modified R-matrix calculation of THM half-off-energy-shell (HOES) cross
+  sections, with on-shell observables from the same levels, designed as a
+  forward model for MCMC fits.
+type: software
+authors:
+  - family-names: Oliva
+    given-names: Alessandro Alberto
+version: 0.8.0
+date-released: 2026-12-21
+license: MIT
+repository-code: "https://github.com/alexoliva91/mrmpy"
+keywords:
+  - R-matrix
+  - Trojan Horse Method
+  - nuclear astrophysics
+  - MCMC
